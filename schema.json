@@ -1,0 +1,30 @@
+{
+  "port": {
+    "variable": "APP_PORT"
+  },
+  "domains": [],
+  "rate_limit": {
+    "events": 100,
+    "window": "1m",
+    "zone": "dynamic"
+  },
+  "variables": [
+    {
+      "name": "APP_PORT",
+      "description": "Port Scoreable listens on at 0.0.0.0.",
+      "example": "8080",
+      "required": false
+    },
+    {
+      "name": "ADMIN_USERNAME",
+      "description": "Username for the bootstrap administrator account.",
+      "example": "admin",
+      "required": true
+    },
+    {
+      "name": "ADMIN_PASSWORD",
+      "description": "Unique password of at least 16 characters for the bootstrap administrator account. Keep it in Uppr's config/.env.",
+      "required": true
+    }
+  ]
+}
