@@ -13,3 +13,7 @@ config/
 scoreable
 node_modules/
 previews/
+# uppr: never include runtime state in build context
+config/
+data/
+.git/

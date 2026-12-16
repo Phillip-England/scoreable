@@ -2,7 +2,9 @@
   "port": {
     "variable": "APP_PORT"
   },
-  "domains": [],
+  "domains": [
+    "scoreable.cfasuite.com"
+  ],
   "rate_limit": {
     "events": 100,
     "window": "1m",
