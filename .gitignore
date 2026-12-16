@@ -1,0 +1,13 @@
+data/
+config/
+.env
+.env.*
+*.env
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pdf
+scoreable
+node_modules/
+previews/

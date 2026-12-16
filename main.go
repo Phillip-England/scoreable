@@ -159,6 +159,12 @@ func normalize(c Scorecard) Scorecard {
 		x.Date = trim(x.Date, 40)
 		x.Interviewer = trim(x.Interviewer, 120)
 		x.Recommendation = trim(x.Recommendation, 80)
+		if x.Recommendation == "Do not hire" {
+			x.Recommendation = "Do not Hire"
+		}
+		if stage == "face_to_face" && x.Recommendation == "Hire" {
+			x.Recommendation = "Move to Final Interview"
+		}
 		x.Comments = trim(x.Comments, 6000)
 		answers := map[string]Answer{}
 		for _, comp := range competencies {
@@ -185,6 +191,7 @@ func pdfText(s string) string {
 	return b.String()
 }
 func pdf(c Scorecard) ([]byte, error) {
+	c = normalize(c)
 	c = normalize(c)
 	p := gofpdf.New("P", "mm", "Letter", "")
 	p.SetMargins(14, 14, 14)

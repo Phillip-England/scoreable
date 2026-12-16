@@ -7,9 +7,9 @@ const points = {A: 4, B: 3, C: 2, D: 1, F: 0};
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const input = (label, path, value = '', type = 'text', extra = '') => `<label for="${path}">${label}</label><input id="${path}" data-path="${path}" type="${type}" value="${esc(value)}" ${extra}>`;
-const area = (label, path, value = '') => `<label for="${path}">${label}</label><textarea id="${path}" data-path="${path}" rows="3">${esc(value)}</textarea>`;
+const area = (label, path, value = '', rows = 3) => `<label for="${path}">${label}</label><textarea id="${path}" data-path="${path}" rows="${rows}">${esc(value)}</textarea>`;
 const select = (label, path, value, options) => `<label for="${path}">${label}</label><select id="${path}" data-path="${path}"><option value="">Select</option>${options.map(option => `<option value="${esc(option)}" ${option === value ? 'selected' : ''}>${esc(option)}</option>`).join('')}</select>`;
-const scoreSelect = (path, value, name) => `<select id="${path}" data-path="${path}" aria-label="Score for ${esc(name)}"><option value="">Grade</option>${['A', 'B', 'C', 'D', 'F'].map(option => `<option value="${option}" ${option === value ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
+const scoreSelect = (path, value, name) => `<select id="${path}" data-path="${path}" aria-label="Score for ${esc(name)}"><option value="">Grade</option>${['D', 'F'].includes(value) ? `<option value="${value}" selected disabled>Regrade previous score</option>` : ''}${['A', 'B', 'C'].map(option => `<option value="${option}" ${option === value ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
 const grade = answers => {
   const values = keys.map(key => points[answers?.[key]?.score]).filter(value => value !== undefined);
   if (!values.length) return {letter: '', average: '', count: 0};
@@ -35,23 +35,27 @@ const displayTime = value => {
   const hour = Number(time.slice(0, 2));
   return `${hour % 12 || 12}:${time.slice(3)} ${hour < 12 ? 'AM' : 'PM'}`;
 };
-const availabilityDayComplete = value => value?.status === 'unavailable' || (value?.status === 'available' && validHalfHourTime(value.start) && validHalfHourTime(value.end));
+const availabilityDayComplete = value => value?.status === 'unavailable' || (value?.status === 'available' && validHalfHourTime(value.start) && validHalfHourTime(value.end) && toTimeValue(value.end) > toTimeValue(value.start));
+const availabilityReady = values => days.some(day => values?.[day]?.status === 'available' && availabilityDayComplete(values[day])) && days.every(day => availabilityDayComplete(values?.[day]) || !values?.[day]);
 
 let card = null;
 let page = 'candidate';
-let copySource = '', copiedDays = new Set(), editingDay = '';
-let view = window.location.hash === '#/team' ? 'team' : 'scorecards';
+let copySource = '', selectedDay = '';
+const listPages = {candidates:{title:'Candidates',state:'active'},completed:{title:'Completed',state:'completed'},passed:{title:'Passed',state:'passed'},graveyard:{title:'Graveyard',state:'graveyard'}};
+function viewFromHash() { const name=window.location.hash.slice(2); return ['team', 'settings'].includes(name)||Object.hasOwn(listPages,name)?name:'candidates'; }
+let view = viewFromHash();
+let selectedCandidateId = null;
 let message = '';
 let error = false;
 let account = null, csrf = '', cardId = null, revision = 0, savedCard = null;
-let queue = [], users = [], missing = [], stage = 'New', dirty = new Set(), saveTimer = null, saving = null, exportToken = '', deleteMode = false;
+let queue = [], users = [], missing = [], stage = 'New', dirty = new Set(), saveTimer = null, saving = null, exportToken = '';
 const clone = value => structuredClone(value);
 const valueAt = (obj, path) => path.split('.').reduce((v, key) => v?.[key], obj);
 function putAt(obj, path, value) { const parts = path.split('.'); let target = obj; for (const key of parts.slice(0, -1)) target = target[key] ??= {}; target[parts.at(-1)] = value; }
 function changed(path) { dirty.add(path); syncExportState(); syncSectionProgress(); clearTimeout(saveTimer); saveTimer = setTimeout(() => saveCard().catch(cause => status(cause.message, true)), 650); }
 async function api(path, options = {}) { const response = await fetch(path, {...options, headers: {...(options.body instanceof FormData ? {} : {'Content-Type':'application/json'}), ...(csrf ? {'X-CSRF-Token':csrf} : {}), ...options.headers}}); if (response.status === 401 && path !== '/api/login') { account = null; card = null; render(); throw Error('Session expired. Please sign in.'); } return response; }
 async function jsonResponse(response) { const data = await response.json(); if (!response.ok) throw Error(data.error || 'Request failed.'); return data; }
-function cardFromPayload(data) { cardId = data.id; revision = data.revision; card = prepareCard(data.card); savedCard = clone(card); stage = data.stage; missing = data.missing || []; dirty.clear(); copySource = ''; copiedDays.clear(); editingDay = ''; }
+function cardFromPayload(data) { cardId = data.id; revision = data.revision; card = prepareCard(data.card); savedCard = clone(card); stage = data.stage; missing = data.missing || []; dirty.clear(); copySource = ''; selectedDay = ''; }
 async function saveCard() {
   clearTimeout(saveTimer); if (!card || !dirty.size) return;
   if (saving) { await saving; if (dirty.size) return saveCard(); return; }
@@ -60,14 +64,16 @@ async function saveCard() {
     let merged = false; let response = await api(`/api/scorecards/${cardId}`, {method:'PUT', body:JSON.stringify({card:draft,revision:previous})});
     if (response.status === 409) {
       merged = true; const latest = await response.json();
+      if (latest.state === 'passed') { dirty.clear(); card = null; cardId = null; queue = await jsonResponse(await api('/api/scorecards')); render(); status('Candidate moved to Passed.'); return; }
       const overlap = paths.filter(path => path !== 'last_section' && JSON.stringify(valueAt(base,path)) !== JSON.stringify(valueAt(latest.card,path)));
       if (overlap.length) { showDialog(`<h2>Shared edit conflict</h2><p>Another person changed ${overlap.length === 1 ? 'the same field' : 'some of the same fields'}. Your edit is still on screen. Reload this scorecard to review the latest saved version.</p><div class="dialog-actions"><button type="button" id="keep-edit">Keep my edit on screen</button><button type="button" id="reload-card" class="primary">Reload saved version</button></div>`); root.querySelector('#keep-edit').onclick=closeDialog; root.querySelector('#reload-card').onclick=async()=>{ closeDialog(); await openCard(cardId); }; throw Error('Shared edit conflict. Review the dialog.'); }
       for (const path of paths) putAt(latest.card,path,valueAt(draft,path));
       response = await api(`/api/scorecards/${cardId}`, {method:'PUT',body:JSON.stringify({card:latest.card,revision:latest.revision})});
       if (response.status === 409) throw Error('The scorecard changed again. Reload and try saving.');
     }
-    const data = await jsonResponse(response); revision = data.revision; savedCard = clone(prepareCard(data.card)); stage = data.stage; missing = data.missing || []; 
+    const data = await jsonResponse(response); revision = data.revision; savedCard = clone(prepareCard(data.card)); stage = data.stage; missing = data.missing || [];
     for (const path of paths) if (JSON.stringify(valueAt(card,path)) === JSON.stringify(valueAt(draft,path))) dirty.delete(path); if (!dirty.size) card = clone(savedCard); if (merged && !dirty.size) { render(); status('Merged your changes with a teammate’s update.'); }
+    if (data.state === 'passed') { card = null; cardId = null; queue = await jsonResponse(await api('/api/scorecards')); render(); status('Candidate moved to Passed.'); }
     syncExportState(); syncSectionProgress();
   })();
   try { await saving; } finally { saving = null; syncExportState(); }
@@ -110,7 +116,9 @@ function prepareCard(data) {
   for (const stage of ['face_to_face', 'final']) {
     const interview = data.interviews[stage] ??= {};
     interview.answers ??= {};
-    interview.recommendation = ['Hire', 'Do not hire', 'Need to discuss further'].includes(interview.recommendation) ? interview.recommendation : '';
+    if (interview.recommendation === 'Do not hire') interview.recommendation = 'Do not Hire';
+    if (stage === 'face_to_face' && interview.recommendation === 'Hire') interview.recommendation = 'Move to Final Interview';
+    interview.recommendation = (stage === 'face_to_face' ? ['Move to Final Interview', 'Do not Hire'] : ['Hire', 'Do not Hire']).includes(interview.recommendation) ? interview.recommendation : '';
     for (const key of keys) {
       const answer = interview.answers[key] ??= {};
       answer.score = Object.hasOwn(points, answer.score) ? answer.score : '';
@@ -136,7 +144,7 @@ function sectionProgress(section) {
     return {done: items.filter(Boolean).length, total: items.length};
   }
   if (section === 'availability') {
-    return {done: days.filter(day => availabilityDayComplete(card.availability?.[day])).length, total: days.length};
+    return {done: availabilityReady(card.availability) ? 1 : 0, total: 1};
   }
   const interview = card.interviews?.[section] || {};
   const date = interview.date || '';
@@ -148,7 +156,7 @@ function sectionProgress(section) {
   const items = [
     validDate,
     !!String(interview.interviewer || '').trim(),
-    ['Hire', 'Do not hire', 'Need to discuss further'].includes(interview.recommendation),
+    (section === 'face_to_face' ? ['Move to Final Interview', 'Do not Hire'] : ['Hire', 'Do not Hire']).includes(interview.recommendation),
     !!String(interview.comments || '').trim(),
     ...keys.flatMap(key => [Object.hasOwn(points, interview.answers?.[key]?.score), !!String(interview.answers?.[key]?.comments || '').trim()])
   ];
@@ -169,13 +177,24 @@ function sectionHasData(section) {
   return !![interview.interviewer, interview.recommendation, interview.comments, ...keys.flatMap(key => [interview.answers?.[key]?.score, interview.answers?.[key]?.comments])].some(Boolean);
 }
 
-function resumePage() {
-  if (pages.some(([key]) => key === card.last_section)) return card.last_section;
-  return [...pages].reverse().find(([key]) => sectionHasData(key))?.[0] || 'candidate';
+function firstEmpty() {
+  for (const path of ['first_name','last_name','phone_area','phone_prefix','phone_line','location','pay_band','pay_rate']) if (!String(valueAt(card, path) || '').trim()) return {page:'candidate', path};
+  for (const day of days) { const value=card.availability?.[day]; if (value?.status === 'available') { for (const edge of ['start','end']) if (!validHalfHourTime(value[edge])) return {page:'availability', day, edge}; if (toTimeValue(value.end) <= toTimeValue(value.start)) return {page:'availability', day, edge:'end'}; } }
+  if (!availabilityReady(card.availability)) return {page:'availability', day:days[0]};
+  for (const stage of ['face_to_face','final']) {
+    for (const field of ['date','interviewer']) { const path=`interviews.${stage}.${field}`; if (!String(valueAt(card,path) || '').trim()) return {page:stage,path}; }
+    for (const key of keys) for (const field of ['score','comments']) { const path=`interviews.${stage}.answers.${key}.${field}`; if (!String(valueAt(card,path) || '').trim()) return {page:stage,path}; }
+    const notesPath=`interviews.${stage}.comments`; if (!String(valueAt(card,notesPath) || '').trim()) return {page:stage,path:notesPath};
+    const recommendationPath=`interviews.${stage}.recommendation`; if (!String(valueAt(card,recommendationPath) || '').trim()) return {page:stage,path:recommendationPath};
+  }
+  return null;
 }
+function focusEmpty(target) { if (!target) return; const selector=target.path ? `[data-path="${target.path}"]` : target.edge ? `[data-time="${target.day}.${target.edge}"]` : `[data-day-status="${target.day}"]`; requestAnimationFrame(()=>{ const element=root.querySelector(selector); if (!element) return; element.focus({preventScroll:true}); element.scrollIntoView({block:'center'}); }); }
+function resumePage() { return firstEmpty()?.page || card.last_section || 'candidate'; }
+function jumpToEmpty() { const target=firstEmpty(); if (!target) { status('All fields are complete.'); return; } if (target.page === 'availability' && target.day) { selectedDay=target.day; copySource=''; } if (target.page !== page) setPage(target.page); else if (target.page === 'availability') render(); focusEmpty(target); }
 
 function setPage(next) {
-  if (next !== 'availability') { copySource = ''; copiedDays.clear(); editingDay = ''; }
+  if (next !== 'availability') copySource = '';
   page = next;
   render();
   window.scrollTo(0, 0);
@@ -184,148 +203,160 @@ function setPage(next) {
 function status(text, isError = false) {
   message = text; error = isError;
   const element = root.querySelector('#message');
-  if (element) { element.textContent = text; element.className = isError ? 'error' : 'success'; } const dialog = root.querySelector('.dialog'); if (dialog && isError) { let note=dialog.querySelector('.dialog-error'); if (!note) { note=document.createElement('p'); note.className='dialog-error error'; dialog.append(note); } note.textContent=text; }
+  if (element) { element.textContent = text; element.className = `status ${isError ? 'error' : 'success'}`; element.setAttribute('role', isError ? 'alert' : 'status'); } const dialog = root.querySelector('.dialog'); if (dialog && isError) { let note=dialog.querySelector('.dialog-error'); if (!note) { note=document.createElement('p'); note.className='dialog-error error'; dialog.append(note); } note.textContent=text; }
 }
 
 function candidatePage() {
-  return `<div class="page-heading"><span class="eyebrow">01 / 04</span><h1>Candidate details</h1><p>Start with the information that follows the candidate through both interviews.</p></div><div class="panel"><div class="candidate-grid"><div>${input('First name', 'first_name', card.first_name, 'text', 'autocomplete="given-name"')}</div><div>${input('Last name', 'last_name', card.last_name, 'text', 'autocomplete="family-name"')}</div><div class="phone-group"><span id="phone-label" class="field-label">Phone number</span><div class="phone-inputs" role="group" aria-labelledby="phone-label"><label class="sr-only" for="phone_area">Area code</label><input id="phone_area" data-path="phone_area" type="tel" inputmode="numeric" maxlength="3" autocomplete="tel-area-code" data-phone aria-label="Area code" placeholder="000" value="${esc(card.phone_area)}"><label class="sr-only" for="phone_prefix">Next three digits</label><input id="phone_prefix" data-path="phone_prefix" type="tel" inputmode="numeric" maxlength="3" autocomplete="tel-local-prefix" data-phone aria-label="Next three digits" placeholder="000" value="${esc(card.phone_prefix)}"><label class="sr-only" for="phone_line">Last four digits</label><input id="phone_line" data-path="phone_line" type="tel" inputmode="numeric" maxlength="4" autocomplete="tel-local-suffix" data-phone aria-label="Last four digits" placeholder="0000" value="${esc(card.phone_line)}"></div></div><div>${select('Location', 'location', card.location, ['Southroads', 'Utica'])}</div><div>${input('Pay band', 'pay_band', card.pay_band)}</div><div><label for="pay_rate">Pay rate</label><div class="currency"><span aria-hidden="true">$</span><input id="pay_rate" data-path="pay_rate" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${esc(String(card.pay_rate || '').replace(/^\$/, ''))}"><span class="currency-unit">/ hour</span></div></div></div></div>`;
+  return `<div class="page-heading"><h1>Candidate details</h1></div><div class="panel"><div class="candidate-grid"><div>${input('First name', 'first_name', card.first_name, 'text', 'autocomplete="given-name"')}</div><div>${input('Last name', 'last_name', card.last_name, 'text', 'autocomplete="family-name"')}</div><div class="phone-group"><span id="phone-label" class="field-label">Phone number</span><div class="phone-inputs" role="group" aria-labelledby="phone-label"><label class="sr-only" for="phone_area">Area code</label><input id="phone_area" data-path="phone_area" type="tel" inputmode="numeric" maxlength="3" autocomplete="tel-area-code" data-phone aria-label="Area code" placeholder="000" value="${esc(card.phone_area)}"><label class="sr-only" for="phone_prefix">Next three digits</label><input id="phone_prefix" data-path="phone_prefix" type="tel" inputmode="numeric" maxlength="3" autocomplete="tel-local-prefix" data-phone aria-label="Next three digits" placeholder="000" value="${esc(card.phone_prefix)}"><label class="sr-only" for="phone_line">Last four digits</label><input id="phone_line" data-path="phone_line" type="tel" inputmode="numeric" maxlength="4" autocomplete="tel-local-suffix" data-phone aria-label="Last four digits" placeholder="0000" value="${esc(card.phone_line)}"></div></div><div>${select('Location', 'location', card.location, ['Southroads', 'Utica'])}</div><div>${input('Pay band', 'pay_band', card.pay_band)}</div><div><label for="pay_rate">Pay rate</label><div class="currency"><span aria-hidden="true">$</span><input id="pay_rate" data-path="pay_rate" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${esc(String(card.pay_rate || '').replace(/^\$/, ''))}"><span class="currency-unit">/ hour</span></div></div></div></div>`;
 }
 
 function availabilityTimePicker(day, edge, value) {
-  const time = validHalfHourTime(value) ? toTimeValue(value) : '';
-  const hour = time ? Number(time.slice(0, 2)) : 0;
-  const clock = time ? `${hour % 12 || 12}:${time.slice(3)}` : '';
-  const period = time ? (hour < 12 ? 'AM' : 'PM') : '';
-  const id = `${day}-${edge}`;
-  const times = Array.from({length:12}, (_, index) => index || 12).flatMap(number => ['00','30'].map(minute => `${number}:${minute}`));
-  return `<div class="time-pair ${edge}"><label for="${id}-clock">${edge === 'start' ? 'Start' : 'End'} time</label><div class="time-selects"><select id="${id}-clock" data-clock="${day}.${edge}" aria-label="${day} ${edge} time"><option value="">Time</option>${times.map(option => `<option value="${option}" ${clock === option ? 'selected' : ''}>${option}</option>`).join('')}</select><select data-period="${day}.${edge}" aria-label="${day} ${edge} AM or PM"><option value="">—</option><option value="AM" ${period === 'AM' ? 'selected' : ''}>AM</option><option value="PM" ${period === 'PM' ? 'selected' : ''}>PM</option></select></div></div>`;
+  if (card.availability?.[day]?.status !== 'available') return '';
+  const selected = toTimeValue(value);
+  const start = toTimeValue(card.availability[day].start);
+  const times = Array.from({length:38}, (_, index) => {
+    const slot = index + 10;
+    return `${String(Math.floor(slot / 2)).padStart(2, '0')}:${slot % 2 ? '30' : '00'}`;
+  });
+  const options = times.filter(time => edge === 'start' ? time < '23:30' : start && time > start);
+  const legacy = selected && !options.includes(selected) ? `<option value="${selected}" selected disabled>Previous ${displayTime(selected)} — change</option>` : '';
+  const disabled = edge === 'end' && !start ? 'disabled' : '';
+  return `<div class="availability-time"><select id="${day}-${edge}" data-time="${day}.${edge}" aria-label="${day} ${edge} time" ${disabled}><option value="">${edge === 'start' ? 'Start' : 'End'}</option>${legacy}${options.map(time=>`<option value="${time}" ${time===selected?'selected':''}>${displayTime(time)}</option>`).join('')}</select></div>`;
 }
-function availabilitySummary(day) {
-  const value = card.availability?.[day];
-  if (value?.status === 'unavailable') return 'Unavailable';
-  if (availabilityDayComplete(value)) return `${displayTime(value.start)} to ${displayTime(value.end)}`;
-  return value?.status === 'available' ? 'Add working hours' : 'Needs review';
-}
+const copyIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="7" y="6" width="10" height="11" fill="none" stroke="currentColor"/><path d="M13 4H4v10" fill="none" stroke="currentColor"/></svg>';
+const clearIcon = '<svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M4 6h12M7 6V4h6v2M6 6l1 11h6l1-11M9 9v5m2-5v5" fill="none" stroke="currentColor"/></svg>';
+const penIcon = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.5 4.5 3 3M3.5 16.5l3.5-.7 9-9a2.1 2.1 0 0 0-3-3l-9 9-.5 3.7Z"/></svg>';
 function availabilityPage() {
-  if (copySource && !availabilityDayComplete(card.availability?.[copySource])) { copySource = ''; copiedDays.clear(); }
-  const completed = days.filter(day => availabilityDayComplete(card.availability?.[day])).length;
-  const source = card.availability?.[copySource];
-  const sourceName = copySource ? copySource[0].toUpperCase() + copySource.slice(1) : '';
-  const remaining = days.filter(day => day !== copySource && !copiedDays.has(day));
-  const editorValue = card.availability?.[editingDay];
-  const editorName = editingDay ? editingDay[0].toUpperCase() + editingDay.slice(1) : '';
-  const editor = !copySource && editingDay ? `<section class="availability-editor panel" id="day-editor"><div class="day-editor-heading"><div><span class="eyebrow">DAY AVAILABILITY</span><h2>${editorName}</h2></div><div class="day-editor-actions"><button type="button" id="close-day-editor">Done</button><button type="button" id="copy-from-editor" class="primary" ${availabilityDayComplete(editorValue) ? '' : 'disabled title="Complete this day before copying"'}>Copy</button></div></div><fieldset class="availability-radios"><legend class="sr-only">${editorName} availability</legend><label><input type="radio" name="availability-${editingDay}" data-day-status="${editingDay}" value="unavailable" ${editorValue?.status === 'unavailable' ? 'checked' : ''}>Unavailable</label><label><input type="radio" name="availability-${editingDay}" data-day-status="${editingDay}" value="available" ${editorValue?.status === 'available' ? 'checked' : ''}>Available</label></fieldset>${editorValue?.status === 'available' ? `<div class="availability-controls">${availabilityTimePicker(editingDay, 'start', editorValue.start)}${availabilityTimePicker(editingDay, 'end', editorValue.end)}</div>` : ''}</section>` : '';
-  const tiles = (copySource ? remaining : days).map(day => {
-    const label = day[0].toUpperCase() + day.slice(1);
-    const value = card.availability?.[day];
-    const complete = availabilityDayComplete(value);
-    const state = value?.status === 'unavailable' ? 'unavailable' : complete ? 'available' : value?.status === 'available' ? 'partial' : 'unreviewed';
-    const action = copySource ? `data-copy-to="${day}" aria-label="Copy ${sourceName} availability to ${label}"` : `data-edit-day="${day}" aria-label="Edit ${label} availability"`;
-    return `<button type="button" class="day-tile is-${state} ${editingDay === day && !copySource ? 'selected' : ''} ${copySource ? 'copy-target-tile' : ''}" ${action}><strong>${label}</strong><span>${availabilitySummary(day)}</span>${copySource ? '<small>Copy here →</small>' : ''}</button>`;
+  if (!selectedDay) selectedDay='monday';
+  const rows = days.map(day => {
+    const value = card.availability?.[day] || {};
+    const label = day[0].toUpperCase()+day.slice(1);
+    const summary = value.status==='available' ? (availabilityDayComplete(value) ? `${displayTime(value.start)}–${displayTime(value.end)}` : 'Available · set times') : value.status==='unavailable' ? 'Off' : 'Set day';
+    const copySummary = value.status==='available' && availabilityDayComplete(value) ? `${displayTime(value.start).replace(':00 ', ' ')}–${displayTime(value.end).replace(':00 ', ' ')}` : summary;
+    const editing = !copySource && selectedDay===day;
+    const details = editing ? value.status==='available' ? `${availabilityTimePicker(day,'start',value.start)}${availabilityTimePicker(day,'end',value.end)}` : '<span class="availability-summary">Off</span>' : copySource && copySource!==day ? `<div class="availability-copy-target"><span class="availability-summary" aria-live="polite">${copySummary}</span><button type="button" class="paste-day" data-paste-day="${day}" aria-label="Paste ${copySource} availability to ${label}" title="Paste copied availability">${penIcon}</button></div>` : copySource ? `<span class="availability-summary">${copySummary}</span>` : `<button type="button" class="availability-summary" data-select-day="${day}" aria-label="Edit ${label} availability: ${summary}">${summary}</button>`;
+    return `<div class="availability-row ${editing?'selected':''} ${copySource===day?'copy-source':''} ${copySource?'copy-mode':''} ${editing && value.status==='available'?'editing-times':''}" data-day-row="${day}"><strong>${label}</strong>${details}</div>`;
   }).join('');
-  return `<div class="page-heading"><span class="eyebrow">02 / 04</span><h1>Weekly availability</h1><p>Set availability for Monday through Saturday.</p></div><div class="availability-progress">${completed} of ${days.length} days complete</div>${copySource ? `<div class="copy-mode-bar"><div><strong>Copying ${sourceName}: ${availabilitySummary(copySource)}</strong><span>${remaining.length ? 'Select destination days below.' : 'All other days copied.'}</span></div><button type="button" id="copy-done">Done copying</button></div>` : ''}${editor}<div class="day-grid">${tiles || (copySource ? '<p class="copy-empty">All other days have been copied.</p>' : '')}</div>`;
+  const selected=card.availability?.[selectedDay] || {};
+  const statusControls=copySource ? '<button type="button" id="copy-done" class="copy-done">Done copying</button>' : `<div class="availability-status" role="radiogroup" aria-label="${selectedDay} availability"><label><input type="radio" name="day-status" data-day-status="${selectedDay}" value="available" ${selected.status==='available'?'checked':''}>Available</label><label><input type="radio" name="day-status" data-day-status="${selectedDay}" value="unavailable" ${selected.status!=='available'?'checked':''}>Off</label></div>`;
+  return `<div class="page-heading availability-heading"><h1>Availability</h1>${statusControls}</div><div class="availability-table"><div class="availability-head"><span>Day</span><span>Start</span><span>End</span></div>${rows}</div>`;
+}
+function selectAvailabilityDay(day) {
+  selectedDay=day;
+  const toolbar=root.querySelector('#availability-toolbar');
+  if (!toolbar) return;
+  const label=day[0].toUpperCase()+day.slice(1);
+  toolbar.hidden=false;
+  if (copySource) {
+    toolbar.innerHTML=`<strong>Copying ${copySource[0].toUpperCase()+copySource.slice(1)}</strong>`;
+    return;
+  }
+  toolbar.innerHTML=`<strong>${label}</strong><button type="button" id="copy-selected" aria-label="Copy ${label}" title="Copy ${label}" ${availabilityDayComplete(card.availability?.[day])?'':'disabled'}>${copyIcon}<span>Copy</span></button><button type="button" id="clear-selected" aria-label="Clear ${label}" title="Clear ${label}">${clearIcon}<span>Clear</span></button>`;
+  root.querySelector('#copy-selected').onclick=()=>{copySource=day;render();};
+  root.querySelector('#clear-selected').onclick=()=>{
+    card.availability[day]={status:'unavailable',start:'',end:''};
+    if (copySource===day) copySource='';
+    card.last_section='availability';changed(`availability.${day}`);changed('last_section');render();
+  };
 }
 
 function interviewPage(stage) {
   const final = stage === 'final';
   const interview = card.interviews[stage];
-  const summary = grade(interview.answers);
-  return `<div class="page-heading"><span class="eyebrow">${final ? '04' : '03'} / 04</span><h1>${final ? 'Final interview' : 'Face to face interview'}</h1><p>Record notes and grade each competency. The overall grade updates automatically.</p></div><div class="panel interview-panel"><div class="interview-top"><div class="interview-fields"><div>${input('Interview date', `interviews.${stage}.date`, interview.date, 'date')}</div><div>${input('Interviewer', `interviews.${stage}.interviewer`, interview.interviewer)}</div><div>${select('Recommendation', `interviews.${stage}.recommendation`, interview.recommendation, ['Hire', 'Do not hire', 'Need to discuss further'])}</div></div><div class="grade-card"><span>Overall grade</span><strong id="grade-letter">${summary.letter || '—'}</strong><small id="grade-detail">${summary.count ? `${summary.average} / 4 · ${summary.count} of 5 scored` : 'Score competencies below'}</small></div></div><div class="interview-comments">${area('Interview notes', `interviews.${stage}.comments`, interview.comments)}</div></div><div class="section-title"><h2>Core team member competencies</h2><span>A highest · F lowest</span></div><div class="competency-list">${keys.map((key, i) => { const answer = interview.answers[key] || {}; return `<div class="competency"><div class="competency-title"><span>${String(i + 1).padStart(2, '0')}</span><h3>${names[i]}</h3></div><div class="competency-score">${scoreSelect(`interviews.${stage}.answers.${key}.score`, answer.score, names[i])}</div><div class="competency-notes">${area('Evidence / notes', `interviews.${stage}.answers.${key}.comments`, answer.comments)}</div></div>`; }).join('')}</div>`;
+  return `<div class="page-heading"><h1>${final ? 'Final interview' : 'Face to face interview'}</h1></div><div class="panel interview-panel"><div class="interview-fields"><div>${input('Interview date', `interviews.${stage}.date`, interview.date, 'date')}</div><div>${input('Interviewer', `interviews.${stage}.interviewer`, interview.interviewer)}</div></div><div class="competency-list">${keys.map((key, i) => { const answer = interview.answers[key] || {}; return `<div class="competency"><div class="competency-title"><span>${String(i + 1).padStart(2, '0')}</span><h3>${names[i]}</h3></div><div class="competency-score">${scoreSelect(`interviews.${stage}.answers.${key}.score`, answer.score, names[i])}</div><div class="competency-notes">${area('Notes', `interviews.${stage}.answers.${key}.comments`, answer.comments, 1)}</div></div>`; }).join('')}</div><div class="interview-comments">${area('Interview notes', `interviews.${stage}.comments`, interview.comments)}</div><div class="interview-recommendation"><div>${select('Recommendation', `interviews.${stage}.recommendation`, interview.recommendation, (final ? ['Hire', 'Do not Hire'] : ['Move to Final Interview', 'Do not Hire']))}</div></div></div>`;
+}
+
+function sizeCompetencyNote(element) {
+  element.style.height = '44px';
+  element.style.height = `${Math.max(44, element.scrollHeight)}px`;
 }
 
 function bindAvailability() {
-  root.querySelector('#close-day-editor')?.addEventListener('click', () => { editingDay = ''; render(); });
-  root.querySelector('#copy-from-editor')?.addEventListener('click', () => {
-    if (!availabilityDayComplete(card.availability?.[editingDay])) return;
-    copySource = editingDay;
-    editingDay = '';
-    copiedDays.clear();
-    render();
+  if (selectedDay) selectAvailabilityDay(selectedDay);
+  root.querySelector('#copy-done')?.addEventListener('click',()=>{copySource='';render();});
+  root.querySelectorAll('[data-day-row]').forEach(row=>row.onclick=event=>{
+    if (copySource || row.dataset.dayRow===selectedDay || event.target.closest('button, select')) return;
+    selectedDay=row.dataset.dayRow;render();root.querySelector(`[data-day-status="${selectedDay}"]`)?.focus();
   });
-  root.querySelector('#copy-done')?.addEventListener('click', () => { copySource = ''; copiedDays.clear(); render(); });
-  root.querySelectorAll('[data-edit-day]').forEach(button => button.onclick = () => {
-    editingDay = button.dataset.editDay;
-    render();
-    root.querySelector('#day-editor')?.scrollIntoView({block:'start'});
+  root.querySelectorAll('[data-select-day]').forEach(button=>button.onclick=()=>{selectedDay=button.dataset.selectDay;render();root.querySelector(`[data-day-status="${selectedDay}"]`)?.focus();});
+  root.querySelectorAll('[data-day-status]').forEach(element=>element.onchange=()=>{
+    const day=element.dataset.dayStatus, previous=card.availability?.[day] || {};
+    selectedDay=day;
+    if (element.value==='unavailable') card.availability[day]={status:'unavailable',start:'',end:''};
+    else card.availability[day]={status:'available',start:previous.start||'',end:previous.end||''};
+    card.last_section='availability'; changed(`availability.${day}`);changed('last_section');render();
+    if (element.value==='available') root.querySelector(`[data-time="${day}.start"]`)?.focus();
   });
-  root.querySelectorAll('[data-day-status]').forEach(element => element.onchange = () => {
-    const day = element.dataset.dayStatus;
-    const status = element.value;
-    card.availability[day] = {status, start:'', end:''};
-    card.last_section = 'availability';
-    changed(`availability.${day}`); changed('last_section');
-    render();
-    if (status === 'available') root.querySelector(`[data-clock="${day}.start"]`)?.focus();
+  root.querySelectorAll('[data-time]').forEach(element=>element.onchange=()=>{
+    const [day,edge]=element.dataset.time.split('.'); selectedDay=day;
+    card.availability[day][edge]=element.value;
+    if (edge==='start' && card.availability[day].end && card.availability[day].end<=element.value) card.availability[day].end='';
+    card.last_section='availability';changed(`availability.${day}`);changed('last_section');
+    if (edge==='start') { render(); root.querySelector(`[data-time="${day}.end"]`)?.focus(); }
+    else { render(); }
   });
-  root.querySelectorAll('[data-clock], [data-period]').forEach(element => element.onchange = () => {
-    const [day, edge] = (element.dataset.clock || element.dataset.period).split('.');
-    const clock = root.querySelector(`[data-clock="${day}.${edge}"]`).value;
-    const period = root.querySelector(`[data-period="${day}.${edge}"]`).value;
-    if (!clock || !period) {
-      if (card.availability[day][edge]) {
-        card.availability[day][edge] = '';
-        changed(`availability.${day}.${edge}`);
-        syncSectionProgress();
-      }
-      if (clock && !period) root.querySelector(`[data-period="${day}.${edge}"]`).focus();
-      return;
-    }
-    const [hour, minute] = clock.split(':').map(Number);
-    const hour24 = hour % 12 + (period === 'PM' ? 12 : 0);
-    card.availability[day][edge] = `${String(hour24).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-    card.last_section = 'availability';
-    changed(`availability.${day}.${edge}`); changed('last_section');
-    render();
-  });
-  root.querySelectorAll('[data-copy-to]').forEach(button => button.onclick = () => {
-    const day = button.dataset.copyTo;
-    card.availability[day] = {...card.availability[copySource]};
-    copiedDays.add(day);
-    card.last_section = 'availability';
-    changed(`availability.${day}`); changed('last_section');
-    render();
-    (root.querySelector('[data-copy-to]') || root.querySelector('#copy-done'))?.focus();
+  root.querySelectorAll('[data-paste-day]').forEach(button=>button.onclick=()=>{
+    const day=button.dataset.pasteDay;selectedDay=day;card.availability[day]={...card.availability[copySource]};
+    card.last_section='availability';changed(`availability.${day}`);changed('last_section');render();
   });
 }
 
-function chrome() { return `<header class="topbar">${account ? '<button type="button" id="menu-toggle" class="menu-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="app-sidebar"><span></span><span></span><span></span></button>' : ''}<div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none"><rect x="8" y="5" width="24" height="30" rx="4" stroke="currentColor" stroke-width="2.4"/><path d="M13 13h8M13 19h6M13 25l3.5 3.5L27 18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="brand-copy"><strong>Scoreable</strong><span>Team member scorecards</span></span></div></header>`; }
-function appFrame(content) { return `${chrome()}<div class="app-shell"><button type="button" class="nav-scrim" id="nav-scrim" aria-label="Close menu" hidden></button><aside class="app-sidebar" id="app-sidebar"><nav aria-label="Main navigation"><span class="sidebar-label">WORKSPACE</span><button type="button" data-view="scorecards" class="side-link ${view === 'scorecards' ? 'active' : ''}" ${view === 'scorecards' ? 'aria-current="page"' : ''}><span aria-hidden="true">▤</span>Scorecards</button>${account.role === 'admin' ? `<button type="button" data-view="team" class="side-link ${view === 'team' ? 'active' : ''}" ${view === 'team' ? 'aria-current="page"' : ''}><span aria-hidden="true">👥</span>Team accounts</button>` : ''}</nav><div class="sidebar-footer"><span class="account-name">${esc(account.username)} <small>${esc(account.role)}</small></span><button type="button" id="logout" class="logout-button">Log out</button></div></aside><div class="app-main">${content}</div></div>`; }
+function chrome() { return `<header class="site-header ${card ? 'has-candidate' : ''}"><div class="header-inner"><div class="header-brand"><strong>Scoreable</strong>${card ? `<span aria-hidden="true">–</span><span id="scorecard-name">${esc(card.candidate_name || 'New candidate')}</span>` : ''}</div>${account ? `<div class="header-mobile-actions"><button type="button" id="menu-toggle" aria-label="Open menu" aria-controls="site-nav" aria-expanded="false">Menu</button></div>` : ''}</div></header>`; }
+function appFrame(content) {
+  return `${chrome()}<div class="app-shell"><button type="button" id="nav-scrim" class="nav-scrim" aria-label="Close navigation" hidden></button><nav class="site-nav" id="site-nav" aria-label="Main navigation">${Object.entries(listPages).map(([key,entry])=>`<button type="button" data-view="${key}" ${view===key?'aria-current="page"':''}>${entry.title}</button>`).join('')}${account.role==='admin'?`<button type="button" data-view="team" ${view==='team'?'aria-current="page"':''}>Team accounts</button>`:''}<button type="button" data-view="settings" ${view==='settings'?'aria-current="page"':''}>Settings</button><button type="button" id="logout">Log out</button></nav><div class="app-main">${content}</div></div>`;
+}
 function bindShell() {
-  const toggle = root.querySelector('#menu-toggle'), sidebar = root.querySelector('#app-sidebar'), scrim = root.querySelector('#nav-scrim');
-  const close = () => { sidebar.classList.remove('open'); scrim.hidden = true; toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-label', 'Open menu'); };
-  toggle.onclick = () => { const open = !sidebar.classList.contains('open'); sidebar.classList.toggle('open', open); scrim.hidden = !open; toggle.setAttribute('aria-expanded', String(open)); toggle.setAttribute('aria-label', open ? 'Close menu' : 'Open menu'); };
-  scrim.onclick = close;
-  root.querySelectorAll('[data-view]').forEach(button => button.onclick = async () => { close(); if (card) await saveCard(); card = null; cardId = null; deleteMode = false; view = button.dataset.view; window.location.hash = view === 'team' ? '#/team' : '#/scorecards'; if (view === 'scorecards') queue = await jsonResponse(await api('/api/scorecards')); else users = await jsonResponse(await api('/api/users')); render(); window.scrollTo(0, 0); });
+  const menu=root.querySelector('#menu-toggle'), nav=root.querySelector('#site-nav'), scrim=root.querySelector('#nav-scrim');
+  if (menu && nav && scrim) {
+    const setMenuOpen=open=>{menu.setAttribute('aria-expanded',String(open));menu.setAttribute('aria-label',open?'Close menu':'Open menu');menu.textContent=open?'Close':'Menu';nav.classList.toggle('open',open);scrim.hidden=!open;};
+    menu.onclick=()=>setMenuOpen(menu.getAttribute('aria-expanded')!=='true');
+    scrim.onclick=()=>{setMenuOpen(false);menu.focus();};
+    root.onkeydown=event=>{if(event.key==='Escape' && nav.classList.contains('open')){setMenuOpen(false);menu.focus();}};
+  }
+  root.querySelectorAll('[data-view]').forEach(button => button.onclick = async () => {
+    if (card) await saveCard();
+    card = null; cardId = null; selectedCandidateId = null; view = button.dataset.view;
+    window.location.hash = `#/${view}`;
+    if (view === 'team') users = await jsonResponse(await api('/api/users'));
+    else if (view !== 'settings') queue = await jsonResponse(await api('/api/scorecards'));
+    render(); window.scrollTo(0, 0);
+  });
   bindLogout();
 }
 const stageClass = value => ({'New':'new','Awaiting face to face':'face','Awaiting final interview':'final','Ready to export':'ready'}[value] || 'new');
-const queueStageLabel = value => value === 'Ready to export' ? 'Completed' : value;
+const queueStageLabel = value => value;
+const tombstoneIcon = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 16V8a5 5 0 0 1 10 0v8M3 16h14M8 9h4m-2-2v5"/></svg>';
+const canExport = item => (item.state === 'active' && item.stage === 'Ready to export') || item.state === 'completed' || (item.state === 'passed' && item.missing_count === 0);
 function queueRow(item) {
-  const completed = item.stage === 'Ready to export';
-  const name = item.name || 'New candidate';
-  const details = `<span class="queue-name">${esc(name)}</span><span class="badge ${stageClass(item.stage)}">${esc(queueStageLabel(item.stage))}</span><span class="queue-meta">${item.missing_count} ${item.missing_count === 1 ? 'item' : 'items'} remaining</span>`;
-  if (deleteMode) return `<div class="queue-row stage-${stageClass(item.stage)} delete-row"><div class="queue-details">${details}</div><button type="button" class="queue-delete danger-button" data-delete-card="${item.id}" aria-label="Delete ${esc(name)} scorecard">Delete</button></div>`;
-  return `<div class="queue-row stage-${stageClass(item.stage)}"><button type="button" class="queue-open" data-id="${item.id}" aria-label="Open ${esc(name)} scorecard">${details}</button>${completed ? `<button type="button" class="queue-export primary" data-export-id="${item.id}" aria-label="Export ${esc(name)} as PDF">Export PDF</button>` : ''}</div>`;
+  const name=item.name||'New candidate', active=item.state==='active';
+  const details=`<span class="queue-name">${esc(name)}</span><span class="badge ${stageClass(item.stage)}">${active?esc(queueStageLabel(item.stage)):esc(item.state==='passed'?'Passed':item.state==='completed'?'Completed':'Graveyard')}</span>`;
+  return `<button type="button" class="queue-row stage-${stageClass(item.stage)} ${selectedCandidateId===item.id?'selected':''}" data-select-candidate="${item.id}" aria-pressed="${selectedCandidateId===item.id}"><span class="queue-details">${details}</span>${active?`<span class="queue-meta">${item.missing_count} ${item.missing_count===1?'item':'items'} remaining</span>`:''}</button>`;
+}
+function renderQueueToolbar() {
+  const toolbar=root.querySelector('#queue-toolbar');
+  if (!toolbar) return;
+  const selected=queue.find(item=>item.id===selectedCandidateId && item.state===(listPages[view]||listPages.candidates).state);
+  if (!selected) selectedCandidateId=null;
+  const newButton=view==='candidates'?'<button type="button" id="new-card" class="queue-icon-button" aria-label="New candidate" title="New candidate"><span aria-hidden="true">+</span></button>':'';
+  const deleteButton=selected?`<button type="button" id="delete-selected" class="queue-icon-button ${selected.state==='graveyard'?'danger-button':''}" title="${selected.state==='graveyard'?'Delete forever':'Move to graveyard'}" aria-label="${selected.state==='graveyard'?'Delete forever':'Move to graveyard'} ${esc(selected.name||'New candidate')}">${selected.state==='graveyard'?clearIcon:tombstoneIcon}</button>`:'';
+  const actions=selected?`<div class="queue-toolbar-actions">${selected.state==='active'?'<button type="button" id="open-selected" class="primary">Interview</button>':''}${canExport(selected)?'<button type="button" id="export-selected" class="export-action">Export</button>':''}</div>`:'';
+  toolbar.innerHTML=newButton+deleteButton+actions;
+  toolbar.querySelector('#new-card')?.addEventListener('click',async()=>{try{const data=await jsonResponse(await api('/api/scorecards',{method:'POST',body:'{}'}));selectedCandidateId=null;cardFromPayload(data);page='candidate';render();focusEmpty(firstEmpty());}catch(cause){status(cause.message,true)}});
+  toolbar.querySelector('#open-selected')?.addEventListener('click',()=>openCard(selected.id));
+  toolbar.querySelector('#export-selected')?.addEventListener('click',()=>exportPDF(selected.id));
+  toolbar.querySelector('#delete-selected')?.addEventListener('click',()=>confirmDeleteScorecard(selected));
 }
 function confirmDeleteScorecard(item) {
-  const name = item.name || 'New candidate';
-  showDialog(`<h2>Delete ${esc(name)}’s scorecard?</h2><p>This permanently removes the scorecard from the shared queue. It cannot be recovered.</p><div class="dialog-actions"><button type="button" id="cancel-card-delete">Cancel</button><button type="button" id="confirm-card-delete" class="danger-primary">Delete scorecard</button></div>`);
-  root.querySelector('#cancel-card-delete').onclick = closeDialog;
-  root.querySelector('#confirm-card-delete').onclick = async event => {
-    const button = event.currentTarget;
-    button.disabled = true;
+  const permanent=item.state==='graveyard', name=item.name||'New candidate';
+  showDialog(`<h2>${permanent?'Delete forever':'Move to graveyard'}?</h2><p>${esc(name)}${permanent?' will be permanently removed.':' can be permanently deleted from the graveyard.'}</p><div class="dialog-actions"><button type="button" id="cancel-card-delete">Cancel</button><button type="button" id="confirm-card-delete" class="${permanent?'danger-primary':'primary'}">${permanent?'Delete forever':'Move'}</button></div>`);
+  root.querySelector('#cancel-card-delete').onclick=closeDialog;
+  root.querySelector('#confirm-card-delete').onclick=async event=>{
+    event.currentTarget.disabled=true;
     try {
-      await jsonResponse(await api(`/api/scorecards/${item.id}`, {method:'DELETE', body:JSON.stringify({revision:item.revision})}));
-      closeDialog();
-      queue = queue.filter(card => card.id !== item.id);
-      if (!queue.length) deleteMode = false;
-      render();
-      status(`${name}’s scorecard was deleted.`);
-    } catch (cause) {
-      closeDialog();
-      try { queue = await jsonResponse(await api('/api/scorecards')); render(); } catch {}
-      status(cause.message, true);
-    }
+      const path=`/api/scorecards/${item.id}${permanent?'/permanent-delete':''}`;
+      await jsonResponse(await api(path,{method:permanent?'POST':'DELETE',body:JSON.stringify({revision:item.revision})}));
+      closeDialog();queue=await jsonResponse(await api('/api/scorecards'));render();status(permanent?'Scorecard deleted.':'Moved to graveyard.');
+    } catch(cause) { closeDialog();queue=await jsonResponse(await api('/api/scorecards'));render();status(cause.message,true); }
   };
 }
 function teamAccountRow(user) {
@@ -376,28 +407,35 @@ function readyToExport() { return stage === 'Ready to export' && missing.length 
 function syncExportState() { const next=root.querySelector('#next'); if (next && page==='final') next.textContent=readyToExport() ? 'Return to queue to export' : 'Review missing items'; }
 function render() {
   if (!account) {
-    root.innerHTML = `${chrome()}<main class="welcome"><div class="login-card"><span class="eyebrow">SCOREABLE ACCESS</span><h1>Sign in</h1><form id="login-form" class="auth-form"><label>Username<input name="username" type="text" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Sign in <span aria-hidden="true">→</span></button></form></div></main><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`;
-    root.querySelector('#login-form').onsubmit = async event => { event.preventDefault(); const form = event.currentTarget; try { await jsonResponse(await api('/api/login',{method:'POST',body:JSON.stringify({username:form.elements.namedItem('username').value,password:form.elements.namedItem('password').value})})); await bootstrap(); } catch (cause) { status(cause.message,true); } };
+    root.innerHTML = `${chrome()}<main class="welcome"><div class="login-card"><h1>Sign in</h1><form id="login-form" class="auth-form"><label>Username<input name="username" type="text" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Sign in</button></form><p id="message" role="${error ? 'alert' : 'status'}" class="status ${error ? 'error' : 'success'}">${esc(message)}</p></div></main>`;
+    root.querySelector('#login-form').onsubmit = async event => { event.preventDefault(); const form = event.currentTarget; status(''); try { await jsonResponse(await api('/api/login',{method:'POST',body:JSON.stringify({username:form.elements.namedItem('username').value,password:form.elements.namedItem('password').value})})); message=''; error=false; await bootstrap(); } catch (cause) { status(cause.message,true); } };
     return;
   }
   if (!card) {
-    if (view === 'team' && account.role === 'admin') {
-      root.innerHTML = appFrame(`<main class="queue team-page"><div class="page-heading"><span class="eyebrow">ADMINISTRATION</span><h1>Team accounts</h1><p>Give teammates access to the shared scorecard queue.</p></div><section class="panel"><div class="admin-heading"><div><h2>People with access</h2><p>Everyone here can open and edit scorecards.</p></div><span class="admin-count">${users.length} ${users.length === 1 ? 'account' : 'accounts'}</span></div><div class="user-list">${users.map(teamAccountRow).join('')}</div></section><section class="panel create-user"><span class="eyebrow">INVITE A TEAMMATE</span><h2>Add an account</h2><p class="create-user-note">We’ll generate an unused username and a secure password.</p><button type="button" id="create-user" class="primary">Create account</button></section></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+    if (view === 'settings') {
+      root.innerHTML = appFrame(`<main class="queue settings-page"><div class="page-heading"><h1>Settings</h1></div><section class="panel"><h2>Account information</h2><dl class="account-details"><div><dt>Username</dt><dd>${esc(account.username)}</dd></div><div><dt>Access level</dt><dd>${account.role === 'admin' ? 'Administrator' : 'Team member'}</dd></div></dl></section></main><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+    } else if (view === 'team' && account.role === 'admin') {
+      root.innerHTML = appFrame(`<main class="queue team-page"><div class="page-heading"><h1>Team accounts</h1></div><section class="panel"><div class="admin-heading"><div><h2>People with access</h2></div><span class="admin-count">${users.length} ${users.length === 1 ? 'account' : 'accounts'}</span></div><div class="user-list">${users.map(teamAccountRow).join('')}</div></section><section class="panel create-user"><h2>Add an account</h2><button type="button" id="create-user" class="primary">Create account</button></section></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
       root.querySelector('#create-user').onclick = async event => { const button=event.currentTarget; button.disabled=true; try { const data=await jsonResponse(await api('/api/users',{method:'POST'})); users.push({id:data.id,username:data.username,role:'user'}); users.sort((a,b)=>a.username.localeCompare(b.username)); render(); showCredentials(data.username,data.password); } catch(cause){status(cause.message,true); button.disabled=false} };
       bindTeamControls();
     } else {
-      root.innerHTML = appFrame(`<main class="queue"><div class="queue-heading"><div><span class="eyebrow">TEAM WORKSPACE</span><h1>Scorecard queue</h1><p>Open a scorecard to continue where the team left off.</p>${deleteMode ? '' : `<button type="button" id="new-card" class="primary new-card">+ New scorecard</button>`}</div><div class="queue-count"><strong>${queue.length}</strong><span>Active scorecards</span></div></div><div class="queue-section-heading"><h2>Candidates</h2>${queue.length ? `<button type="button" id="toggle-delete-mode" class="${deleteMode ? 'danger-button active' : ''}" aria-pressed="${deleteMode}">${deleteMode ? 'Done deleting' : 'Delete mode'}</button>` : ''}</div>${deleteMode ? `<p class="delete-mode-note">Choose a scorecard to remove from the queue.</p>` : ''}<div class="queue-list">${queue.length ? queue.map(queueRow).join('') : `<div class="empty-queue"><strong>Your queue is clear</strong><span>Create a scorecard to start with candidate details.</span></div>`}</div></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
-      if (!deleteMode) root.querySelector('#new-card').onclick = async () => { try { const data=await jsonResponse(await api('/api/scorecards',{method:'POST',body:'{}'})); cardFromPayload(data); page='candidate'; render(); } catch(cause){status(cause.message,true)} };
-      root.querySelector('#toggle-delete-mode')?.addEventListener('click', () => { deleteMode = !deleteMode; render(); });
-      if (!deleteMode) root.querySelectorAll('.queue-row').forEach(row => row.onclick = event => { if (!event.target.closest('[data-export-id]')) openCard(Number(row.querySelector('[data-id]').dataset.id)); });
-      root.querySelectorAll('[data-delete-card]').forEach(button => button.onclick = () => { const item=queue.find(card => card.id === Number(button.dataset.deleteCard)); if (item) confirmDeleteScorecard(item); });
-      root.querySelectorAll('[data-export-id]').forEach(button => button.onclick = () => exportPDF(Number(button.dataset.exportId)));
+      const listPage=listPages[view]||listPages.candidates;
+      const filtered=queue.filter(item=>item.state===listPage.state);
+      if (!filtered.some(item=>item.id===selectedCandidateId)) selectedCandidateId=null;
+      root.innerHTML=appFrame(`<div id="queue-toolbar" class="queue-toolbar" role="toolbar" aria-label="Candidate actions"></div><main class="queue"><div class="queue-heading"><div class="queue-heading-title"><h1>${listPage.title}</h1><span class="queue-count">${filtered.length}</span></div></div><div class="queue-list">${filtered.length?filtered.map(queueRow).join(''):`<div class="empty-queue"><strong>No scorecards here</strong></div>`}</div></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error?'error':'success'}">${esc(message)}</p>`);
+      renderQueueToolbar();
+      root.querySelectorAll('[data-select-candidate]').forEach(button=>button.onclick=()=>{
+        selectedCandidateId=Number(button.dataset.selectCandidate);
+        root.querySelectorAll('[data-select-candidate]').forEach(row=>{const selected=Number(row.dataset.selectCandidate)===selectedCandidateId;row.classList.toggle('selected',selected);row.setAttribute('aria-pressed',String(selected));});
+        renderQueueToolbar();
+      });
     }
     bindShell(); return;
   }
-  root.innerHTML = appFrame(`<main class="workspace"><nav class="page-nav" aria-label="Scorecard sections"><div class="section-candidate"><span class="sidebar-label">CURRENT CANDIDATE</span><strong id="scorecard-name">${esc(card.candidate_name || 'New candidate')}</strong></div><div class="section-links">${pages.map(([key, label], i) => `<button type="button" data-page="${key}" class="${key === page ? 'active' : ''}" ${key === page ? 'aria-current="step"' : ''}><span class="section-number">${String(i + 1).padStart(2, '0')}</span><span class="section-label">${label}</span><small class="section-count"></small></button>`).join('')}</div></nav><div class="page-content">${page === 'candidate' ? candidatePage() : page === 'availability' ? availabilityPage() : interviewPage(page)}<div class="page-bottom"><span>Changes save to the shared queue automatically.</span><button type="button" id="next">${page === 'final' ? (readyToExport() ? 'Return to queue to export' : 'Review missing items') : `Continue to ${pages[pages.findIndex(([key]) => key === page) + 1][1]}`}</button></div></div></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+  root.innerHTML = appFrame(`<main class="workspace"><div class="scorecard-controls"><nav class="page-nav" aria-label="Scorecard sections"><div class="section-links">${pages.map(([key, label], i) => `<button type="button" data-page="${key}" class="${key === page ? 'active' : ''}" ${key === page ? 'aria-current="step"' : ''}><span class="section-label">${label}</span><small class="section-count"></small></button>`).join('')}</div></nav><div class="scorecard-toolbar"><div id="availability-toolbar" class="availability-toolbar" hidden></div>${page==='face_to_face'||page==='final'?`<div class="toolbar-grade"><span>Grade</span><strong id="grade-letter">${grade(card.interviews[page].answers).letter || '—'}</strong><small id="grade-detail" class="sr-only">${grade(card.interviews[page].answers).count ? `${grade(card.interviews[page].answers).average} / 4 · ${grade(card.interviews[page].answers).count} of 5 scored` : 'Score competencies below'}</small></div>`:''}<button type="button" id="jump-empty" aria-label="Go to first empty" title="Go to first empty"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="15" cy="4" r="2"/><path d="m12 8-3 4 3 2 2 4m-2-10 4 3 3-1m-7 4-3 3-4 1m9 0 3 3"/></svg></button></div></div><div class="page-content">${page === 'candidate' ? candidatePage() : page === 'availability' ? availabilityPage() : interviewPage(page)}<div class="page-bottom"><button type="button" id="next">${page === 'final' ? (readyToExport() ? 'Return to queue to export' : 'Review missing items') : `Continue to ${pages[pages.findIndex(([key]) => key === page) + 1][1]}`}</button></div></div></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
   syncSectionProgress();
   root.querySelectorAll('[data-page]').forEach(button => button.onclick = () => setPage(button.dataset.page));
+  root.querySelector('#jump-empty').onclick=jumpToEmpty;
   root.querySelector('#next').onclick = () => page === 'final' ? (readyToExport() ? backQueue() : reviewMissing()) : setPage(pages[pages.findIndex(([key]) => key === page) + 1][0]);
   root.querySelectorAll('[data-path]').forEach(element => element.addEventListener('input', () => {
     let target = card;
@@ -428,10 +466,11 @@ function render() {
     }
   }));
   if (page === 'availability') bindAvailability();
+  root.querySelectorAll('.competency-notes textarea').forEach(element => { sizeCompetencyNote(element); element.addEventListener('input', () => sizeCompetencyNote(element)); });
   bindShell();
 }
-function bindLogout() { root.querySelector('#logout').onclick = async () => { try { if (card) await saveCard(); await api('/api/logout',{method:'POST',body:'{}'}); account=null; csrf=''; card=null; queue=[]; view='scorecards'; window.location.hash=''; render(); } catch(cause){status(cause.message,true)} }; }
-async function openCard(id) { try { cardFromPayload(await jsonResponse(await api(`/api/scorecards/${id}`))); page=resumePage(); render(); window.scrollTo(0,0); } catch(cause){status(cause.message,true)} }
+function bindLogout() { root.querySelector('#logout').onclick = async () => { try { if (card) await saveCard(); await api('/api/logout',{method:'POST',body:'{}'}); account=null; csrf=''; card=null; queue=[]; view='candidates'; window.location.hash=''; render(); } catch(cause){status(cause.message,true)} }; }
+async function openCard(id) { try { const data=await jsonResponse(await api(`/api/scorecards/${id}`)); if(data.state!=='active'){queue=await jsonResponse(await api('/api/scorecards'));render();status('Candidate is no longer in Candidates.');return;} cardFromPayload(data); page=resumePage(); render(); window.scrollTo(0,0); focusEmpty(firstEmpty()); } catch(cause){status(cause.message,true)} }
 async function backQueue() { try { await saveCard(); card=null; cardId=null; queue=await jsonResponse(await api('/api/scorecards')); render(); window.scrollTo(0,0); } catch(cause){status(cause.message,true)} }
 function showMissing(items) {
   showDialog(`<h2>Complete this scorecard first</h2><p>Fill in these items before exporting the PDF:</p><ul class="missing-list">${items.map(item=>`<li>${esc(item)}</li>`).join('')}</ul><button type="button" id="close-dialog">Close</button>`);
@@ -449,21 +488,34 @@ async function reviewMissing() {
 }
 async function exportPDF(id) {
   try {
-    const latest = await jsonResponse(await api(`/api/scorecards/${id}`));
+    const latest=await jsonResponse(await api(`/api/scorecards/${id}`));
     if (latest.missing?.length) { showMissing(latest.missing); return; }
-    const response = await api(`/api/scorecards/${id}/export`,{method:'POST',body:'{}'});
+    const response=await api(`/api/scorecards/${id}/export`,{method:'POST',body:'{}'});
     if (!response.ok) {const data=await response.json();throw Error(data.error||'Export failed.');}
     exportToken=response.headers.get('X-Export-Token');
     const blob=await response.blob(), url=URL.createObjectURL(blob), link=document.createElement('a');
-    link.href=url; link.download=(response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)||[])[1]||'scorecard.pdf'; document.body.append(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),60000);
-    showDialog(`<h2>Confirm your PDF download</h2><p>Check that <strong>${esc(link.download)}</strong> is saved and opens correctly. Confirming will permanently delete this candidate and scorecard from Scoreable.</p><div class="dialog-actions"><button type="button" id="keep-card">Keep scorecard</button><button type="button" id="confirm-export" class="primary">I have the PDF — delete scorecard</button></div>`);
+    link.href=url;link.download=(response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)||[])[1]||'scorecard.pdf';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    if (!exportToken) { status('PDF downloaded.');return; }
+    showDialog(`<h2>Confirm PDF download</h2><p>Check that ${esc(link.download)} opens. This candidate will move to Completed.</p><div class="dialog-actions"><button type="button" id="keep-card">Keep in queue</button><button type="button" id="confirm-export" class="primary">Move to Completed</button></div>`);
     root.querySelector('#keep-card').onclick=closeDialog;
-    root.querySelector('#confirm-export').onclick=async()=>{ try {await jsonResponse(await api(`/api/scorecards/${id}/confirm-export`,{method:'POST',body:JSON.stringify({token:exportToken})})); exportToken=''; closeDialog(); queue=await jsonResponse(await api('/api/scorecards')); render(); status('Export confirmed. The scorecard was deleted.');}catch(cause){status(cause.message,true)} };
-  } catch(cause){status(cause.message,true)}
+    root.querySelector('#confirm-export').onclick=async()=>{try{await jsonResponse(await api(`/api/scorecards/${id}/confirm-export`,{method:'POST',body:JSON.stringify({token:exportToken})}));exportToken='';closeDialog();queue=await jsonResponse(await api('/api/scorecards'));render();status('Moved to Completed.');}catch(cause){status(cause.message,true)}};
+  } catch(cause) {status(cause.message,true)}
 }
 function showDialog(html) {root.querySelector('#export-dialog').innerHTML=`<div class="dialog-backdrop"><section class="dialog panel" role="dialog" aria-modal="true">${html}</section></div>`;}
 function closeDialog(){root.querySelector('#export-dialog').innerHTML='';}
-async function bootstrap(){try{account=await jsonResponse(await api('/api/me'));csrf=account.csrf;queue=await jsonResponse(await api('/api/scorecards'));if(account.role==='admin')users=await jsonResponse(await api('/api/users'));if(account.role!=='admin' && view==='team')view='scorecards';render();}catch{account=null;csrf='';render();}}
-window.addEventListener('hashchange', async () => { if (!account) return; const next = window.location.hash === '#/team' && account.role === 'admin' ? 'team' : 'scorecards'; if (next === view && !card) return; try { if (card) await saveCard(); card=null; cardId=null; view=next; if (view === 'team') users=await jsonResponse(await api('/api/users')); else queue=await jsonResponse(await api('/api/scorecards')); render(); } catch(cause) { status(cause.message,true); } });
-setInterval(async()=>{if(!account)return;try{if(card){if(dirty.size||saving||root.querySelector('#export-dialog')?.innerHTML)return;const latest=await jsonResponse(await api(`/api/scorecards/${cardId}`));if(latest.revision!==revision){cardFromPayload(latest);render();status('Updated with a teammate’s changes.');}}else{if(root.querySelector('#export-dialog')?.innerHTML)return;const next=await jsonResponse(await api('/api/scorecards'));if(JSON.stringify(next)!==JSON.stringify(queue)){queue=next;if(view==='scorecards')render();}}}catch{}},15000);
+async function bootstrap(){try{account=await jsonResponse(await api('/api/me'));csrf=account.csrf;queue=await jsonResponse(await api('/api/scorecards'));if(account.role==='admin')users=await jsonResponse(await api('/api/users'));if(account.role!=='admin' && view==='team')view='candidates';render();}catch{account=null;csrf='';render();}}
+window.addEventListener('hashchange', async () => {
+  if (!account) return;
+  let next=viewFromHash();
+  if (next==='team' && account.role!=='admin') next='candidates';
+  if (next===view && !card) return;
+  try {
+    if (card) await saveCard();
+    card=null;cardId=null;view=next;
+    if (view==='team') users=await jsonResponse(await api('/api/users'));
+    else if (view!=='settings') queue=await jsonResponse(await api('/api/scorecards'));
+    render();
+  } catch(cause) {status(cause.message,true);}
+});
+setInterval(async()=>{if(!account)return;try{if(card){if(dirty.size||saving||root.querySelector('#export-dialog')?.innerHTML)return;const latest=await jsonResponse(await api(`/api/scorecards/${cardId}`));if(latest.state==='passed'){card=null;cardId=null;queue=await jsonResponse(await api('/api/scorecards'));render();status('Candidate moved to Passed.');return;}if(latest.revision!==revision){cardFromPayload(latest);render();status('Updated with a teammate’s changes.');}}else{if(root.querySelector('#export-dialog')?.innerHTML)return;const next=await jsonResponse(await api('/api/scorecards'));if(JSON.stringify(next)!==JSON.stringify(queue)){queue=next;if(view!=='team'&&view!=='settings')render();}}}catch{}},15000);
 bootstrap();

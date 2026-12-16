@@ -1,0 +1,15 @@
+data/
+config/
+.env
+.env.*
+*.env
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pdf
+.git/
+.DS_Store
+scoreable
+node_modules/
+previews/

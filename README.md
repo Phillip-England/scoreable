@@ -1,6 +1,6 @@
 # Scoreable
 
-A shared interview scorecard queue. Active scorecards live in SQLite until a completed card is exported as a PDF and a user confirms that the download was received, or someone deletes a card from the queue. Everyone with an account can edit the same cards.
+A shared interview scorecard queue. Scorecards stay in SQLite through export and can be re-exported later. Everyone with an account can edit active cards.
 
 ## Run locally
 
@@ -14,18 +14,13 @@ Open `http://localhost:8080/` and sign in with the credentials in `.env`. Never 
 
 ## Workflow
 
-1. Sign in and create a new scorecard.
-2. Fill in candidate details, weekly availability from Monday through Saturday, and both interviews. Select a day tile to mark it unavailable or enter start and end times in 30-minute increments, with a separate AM/PM choice. In a completed day's editor, choose **Copy** to apply its availability to other days. Each interview needs its date, interviewer, recommendation, notes, and a score and comment for every competency. The queue shows New, Awaiting face to face, Awaiting final interview, or Ready to export. A card may be opened and edited by any account. Changes save automatically; conflicting edits to the same field are surfaced for review.
-3. Once the queue shows **Completed**, select **Export PDF** on that candidate. The server checks completeness and downloads a one-page PDF with the candidate's details, compact availability, interview decisions, and expanded note excerpts. Its final grade averages all ten competency grades across both interviews. Only the visible report content is included in the PDF; full unabridged notes are not embedded. The card remains in the queue at this point.
-4. Open the downloaded PDF and confirm receipt in the dialog. Only then does Scoreable delete the scorecard. Leaving the dialog or choosing **Keep scorecard** retains it. If anyone edits the card after the PDF was prepared, confirmation is rejected and a fresh export is required.
+1. Sign in and create a scorecard. The editor opens at the first empty field. Use **Go to first empty** to return to unfinished work.
+2. Enter candidate details, availability, and both interviews. The availability table shows Monday through Saturday at once, with every day set to Off on a new scorecard. At least one available day with valid hours is required. Select a day to copy it or clear it back to Off. Choose **Off** for an unavailable day, or select start and end times from 5:00 AM onward; End offers only times after Start. **Copy** a complete day and **Paste** it into other days. Changes save automatically; conflicting edits are shown for review.
+3. The face to face recommendation is **Move to Final Interview** or **Do not Hire**. The final recommendation is **Hire** or **Do not Hire**. Either **Do not Hire** choice moves the candidate to Passed when the change saves, even if the scorecard is incomplete. New competency grades use A, B, or C. All interview fields and competency scores and notes are required for export.
+4. A fully completed candidate marked **Hire** stays in Candidates as **Ready to export**. Export the PDF and confirm the download to move them to Completed. Completed and fully filled out Passed scorecards can regenerate the PDF from saved data. PDFs are never stored on the server.
+5. **Move to graveyard** is available on Candidates, Completed, and Passed, including incomplete scorecards. Only Graveyard offers **Delete forever**, which permanently removes that scorecard's application data.
 
-To discard a scorecard without exporting it, open **Delete mode** on the queue and select **Delete** beside the candidate. Confirm the deletion in the dialog. If a teammate edits that scorecard after the queue loads, refresh before deleting it.
-
-Export confirmation deletes application data; it cannot revoke downloaded copies or copies in external backups. Store exported PDFs according to your organization's retention policy. The application uses SQLite secure deletion and checkpoints its write ahead log after confirmed deletion.
-
-The previous login free version kept data only in a PDF and browser tab. Its old `data/scoreable.sqlite` database is not read or changed by this version. The new database has a separate filename.
-
-One-page PDF examples from local review are in the ignored `data/previews/` directory. Queue contents vary; local records and previews are not part of a fresh deployment.
+The previous login free version kept data only in a PDF and browser tab. Its old `data/scoreable.sqlite` database is not read or changed by this version. The current database uses `data/scoreable-current.sqlite`.
 
 ## Deployment with Uppr
 

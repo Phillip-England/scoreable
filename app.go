@@ -50,6 +50,37 @@ func initDB(path, adminUsername, adminPassword string) error {
 			return err
 		}
 	}
+	var hasState bool
+	cardColumns, err := conn.Query(`PRAGMA table_info(app_scorecards)`)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	for cardColumns.Next() {
+		var cid, notNull, primaryKey int
+		var name, kind string
+		var defaultValue sql.NullString
+		if err = cardColumns.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			cardColumns.Close()
+			conn.Close()
+			return err
+		}
+		if name == "state" {
+			hasState = true
+		}
+	}
+	if err = cardColumns.Err(); err != nil {
+		cardColumns.Close()
+		conn.Close()
+		return err
+	}
+	cardColumns.Close()
+	if !hasState {
+		if _, err = conn.Exec(`ALTER TABLE app_scorecards ADD COLUMN state TEXT NOT NULL DEFAULT 'active'`); err != nil {
+			conn.Close()
+			return err
+		}
+	}
 	// Keep accounts created by the earlier email-based version of this database.
 	columns, err := conn.Query(`PRAGMA table_info(app_users)`)
 	if err != nil {
@@ -90,7 +121,7 @@ func initDB(path, adminUsername, adminPassword string) error {
 		return err
 	}
 	// Update older scorecards to the current schedule and location spelling.
-	rows, err := conn.Query(`SELECT id,data FROM app_scorecards`)
+	rows, err := conn.Query(`SELECT id,data,state FROM app_scorecards`)
 	if err != nil {
 		conn.Close()
 		return err
@@ -100,10 +131,11 @@ func initDB(path, adminUsername, adminPassword string) error {
 		data string
 	}
 	updates := []sundayUpdate{}
+	passedIDs := []int64{}
 	for rows.Next() {
 		var id int64
-		var raw string
-		if err = rows.Scan(&id, &raw); err != nil {
+		var raw, state string
+		if err = rows.Scan(&id, &raw, &state); err != nil {
 			rows.Close()
 			conn.Close()
 			return err
@@ -111,6 +143,9 @@ func initDB(path, adminUsername, adminPassword string) error {
 		var card Scorecard
 		if json.Unmarshal([]byte(raw), &card) != nil {
 			continue
+		}
+		if state == "active" && isPassed(card) {
+			passedIDs = append(passedIDs, id)
 		}
 		_, hasSunday := card.Availability["sunday"]
 		oldLocation := card.Location == "South Rhodes"
@@ -141,7 +176,13 @@ func initDB(path, adminUsername, adminPassword string) error {
 			return err
 		}
 	}
-	if len(updates) > 0 {
+	for _, id := range passedIDs {
+		if _, err = conn.Exec(`UPDATE app_scorecards SET state='passed',export_token=NULL,export_revision=NULL WHERE id=? AND state='active'`, id); err != nil {
+			conn.Close()
+			return err
+		}
+	}
+	if len(updates) > 0 || len(passedIDs) > 0 {
 		if _, err = conn.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 			conn.Close()
 			return err
@@ -344,15 +385,16 @@ func completeness(c Scorecard) (string, []string) {
 			missing = append(missing, "valid pay rate")
 		}
 	}
+	availableDays := 0
 	for _, d := range days {
 		a, reviewed := c.Availability[d]
 		if !reviewed {
-			missing = append(missing, d+" availability")
 			continue
 		}
 		if a.Status == "unavailable" {
 			continue
 		}
+		availableDays++
 		start, startOK := parseAvailabilityTime(a.Start)
 		end, endOK := parseAvailabilityTime(a.End)
 		startOK = startOK && start.Minute()%30 == 0
@@ -363,10 +405,16 @@ func completeness(c Scorecard) (string, []string) {
 		if !endOK {
 			missing = append(missing, d+" end time")
 		}
+		if startOK && endOK && !end.After(start) {
+			missing = append(missing, d+" end time after start")
+		}
+	}
+	if availableDays == 0 {
+		missing = append(missing, "at least one available day")
 	}
 	candidateReady := len(missing) == 0
-	faceReady := interviewMissing(c.Interviews["face_to_face"], "face to face", &missing)
-	finalReady := interviewMissing(c.Interviews["final"], "final interview", &missing)
+	faceReady := interviewMissing(c.Interviews["face_to_face"], "face to face", "face_to_face", &missing)
+	finalReady := interviewMissing(c.Interviews["final"], "final interview", "final", &missing)
 	switch {
 	case !candidateReady:
 		return "New", missing
@@ -378,7 +426,7 @@ func completeness(c Scorecard) (string, []string) {
 		return "Ready to export", missing
 	}
 }
-func interviewMissing(x Interview, label string, missing *[]string) bool {
+func interviewMissing(x Interview, label, interviewStage string, missing *[]string) bool {
 	before := len(*missing)
 	for _, v := range []struct{ value, name string }{{x.Date, "date"}, {x.Interviewer, "interviewer"}, {x.Recommendation, "recommendation"}, {x.Comments, "comments"}} {
 		if v.value == "" {
@@ -390,7 +438,8 @@ func interviewMissing(x Interview, label string, missing *[]string) bool {
 			*missing = append(*missing, label+" valid date")
 		}
 	}
-	if x.Recommendation != "" && x.Recommendation != "Hire" && x.Recommendation != "Do not hire" && x.Recommendation != "Need to discuss further" {
+	validRecommendation := (interviewStage == "face_to_face" && (x.Recommendation == "Move to Final Interview" || x.Recommendation == "Do not Hire")) || (interviewStage == "final" && (x.Recommendation == "Hire" || x.Recommendation == "Do not Hire"))
+	if x.Recommendation != "" && !validRecommendation {
 		*missing = append(*missing, label+" valid recommendation")
 	}
 	for _, comp := range competencies {
@@ -414,9 +463,13 @@ func getCard(id int64) (Scorecard, int, error) {
 	}
 	return c, rev, err
 }
-func cardPayload(id int64, c Scorecard, rev int) any {
+func isPassed(c Scorecard) bool {
+	c = normalize(c)
+	return c.Interviews["face_to_face"].Recommendation == "Do not Hire" || c.Interviews["final"].Recommendation == "Do not Hire"
+}
+func cardPayload(id int64, c Scorecard, rev int, state string) any {
 	stage, missing := completeness(c)
-	return map[string]any{"id": id, "card": c, "revision": rev, "stage": stage, "missing": missing}
+	return map[string]any{"id": id, "card": c, "revision": rev, "stage": stage, "missing": missing, "state": state}
 }
 func parseID(path string) (int64, string, bool) {
 	parts := strings.Split(strings.TrimPrefix(path, "/api/scorecards/"), "/")
@@ -561,7 +614,7 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/api/users/") && role == "admin" && (r.Method == "PUT" || r.Method == "DELETE"):
 		manageUser(w, r, strings.TrimPrefix(p, "/api/users/"))
 	case p == "/api/scorecards" && r.Method == "GET":
-		rows, e := db.Query(`SELECT id,data,revision,updated_at FROM app_scorecards ORDER BY updated_at DESC`)
+		rows, e := db.Query(`SELECT id,data,revision,updated_at,state FROM app_scorecards ORDER BY updated_at DESC`)
 		if e != nil {
 			jsonError(w, 500, "Could not load queue.")
 			return
@@ -570,9 +623,9 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 		out := []any{}
 		for rows.Next() {
 			var id int64
-			var raw, updated string
+			var raw, updated, state string
 			var rev int
-			if rows.Scan(&id, &raw, &rev, &updated) != nil {
+			if rows.Scan(&id, &raw, &rev, &updated, &state) != nil {
 				continue
 			}
 			var c Scorecard
@@ -580,11 +633,14 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			stage, missing := completeness(c)
-			out = append(out, map[string]any{"id": id, "name": c.CandidateName, "stage": stage, "missing_count": len(missing), "updated_at": updated, "revision": rev})
+			out = append(out, map[string]any{"id": id, "name": c.CandidateName, "stage": stage, "state": state, "missing_count": len(missing), "updated_at": updated, "revision": rev})
 		}
 		respond(w, 200, out)
 	case p == "/api/scorecards" && r.Method == "POST":
 		c := blank()
+		for _, day := range days {
+			c.Availability[day] = Availability{Status: "unavailable"}
+		}
 		raw, _ := json.Marshal(c)
 		result, e := db.Exec(`INSERT INTO app_scorecards(data,updated_at,updated_by) VALUES(?,?,?)`, string(raw), now(), uid)
 		if e != nil {
@@ -592,7 +648,7 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id, _ := result.LastInsertId()
-		respond(w, 201, cardPayload(id, c, 1))
+		respond(w, 201, cardPayload(id, c, 1, "active"))
 	case strings.HasPrefix(p, "/api/scorecards/"):
 		id, action, valid := parseID(p)
 		if !valid {
@@ -610,10 +666,19 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 		jsonError(w, 404, "Scorecard not found.")
 		return
 	}
+	var state string
+	if e = db.QueryRow(`SELECT state FROM app_scorecards WHERE id=?`, id).Scan(&state); e != nil {
+		jsonError(w, 404, "Scorecard not found.")
+		return
+	}
 	switch {
 	case action == "" && r.Method == "GET":
-		respond(w, 200, cardPayload(id, c, rev))
+		respond(w, 200, cardPayload(id, c, rev, state))
 	case action == "" && r.Method == "PUT":
+		if state != "active" {
+			jsonError(w, 409, "Only active scorecards can be edited.")
+			return
+		}
 		var v struct {
 			Card     Scorecard `json:"card"`
 			Revision int       `json:"revision"`
@@ -622,12 +687,16 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			return
 		}
 		if v.Revision != rev {
-			respond(w, 409, cardPayload(id, c, rev))
+			respond(w, 409, cardPayload(id, c, rev, state))
 			return
 		}
 		c = normalize(v.Card)
+		nextState := "active"
+		if isPassed(c) {
+			nextState = "passed"
+		}
 		raw, _ := json.Marshal(c)
-		result, e := db.Exec(`UPDATE app_scorecards SET data=?,revision=revision+1,updated_at=?,updated_by=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=?`, string(raw), now(), uid, id, rev)
+		result, e := db.Exec(`UPDATE app_scorecards SET data=?,revision=revision+1,updated_at=?,updated_by=?,state=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=? AND state='active'`, string(raw), now(), uid, nextState, id, rev)
 		if e != nil {
 			jsonError(w, 500, "Could not save scorecard.")
 			return
@@ -635,10 +704,11 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 		n, _ := result.RowsAffected()
 		if n == 0 {
 			latest, r2, _ := getCard(id)
-			respond(w, 409, cardPayload(id, latest, r2))
+			_ = db.QueryRow(`SELECT state FROM app_scorecards WHERE id=?`, id).Scan(&state)
+			respond(w, 409, cardPayload(id, latest, r2, state))
 			return
 		}
-		respond(w, 200, cardPayload(id, c, rev+1))
+		respond(w, 200, cardPayload(id, c, rev+1, nextState))
 	case action == "" && r.Method == "DELETE":
 		var v struct {
 			Revision int `json:"revision"`
@@ -650,7 +720,11 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			jsonError(w, 409, "This scorecard changed. Refresh the queue before deleting it.")
 			return
 		}
-		result, e := db.Exec(`DELETE FROM app_scorecards WHERE id=? AND revision=?`, id, rev)
+		if state == "graveyard" {
+			jsonError(w, 409, "Use permanent delete in the graveyard.")
+			return
+		}
+		result, e := db.Exec(`UPDATE app_scorecards SET state='graveyard',updated_at=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=? AND state=?`, now(), id, rev, state)
 		if e != nil {
 			jsonError(w, 500, "Could not delete scorecard.")
 			return
@@ -659,11 +733,36 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			jsonError(w, 409, "This scorecard changed. Refresh the queue before deleting it.")
 			return
 		}
+		respond(w, 200, map[string]bool{"ok": true})
+	case action == "permanent-delete" && r.Method == "POST":
+		if state != "graveyard" {
+			jsonError(w, 409, "Only graveyard scorecards can be permanently deleted.")
+			return
+		}
+		var v struct {
+			Revision int `json:"revision"`
+		}
+		if !readJSON(w, r, &v) {
+			return
+		}
+		result, e := db.Exec(`DELETE FROM app_scorecards WHERE id=? AND revision=? AND state='graveyard'`, id, v.Revision)
+		if e != nil {
+			jsonError(w, 500, "Could not delete scorecard.")
+			return
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			jsonError(w, 409, "Scorecard changed. Refresh and try again.")
+			return
+		}
 		if _, e := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); e != nil {
 			log.Printf("checkpoint after scorecard deletion: %v", e)
 		}
 		respond(w, 200, map[string]bool{"ok": true})
 	case action == "export" && r.Method == "POST":
+		if state == "graveyard" {
+			jsonError(w, 409, "Scorecard is in the graveyard.")
+			return
+		}
 		stage, missing := completeness(c)
 		if len(missing) > 0 {
 			respond(w, 422, map[string]any{"error": "Complete the scorecard before export.", "stage": stage, "missing": missing})
@@ -672,6 +771,10 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 		file, e := pdf(c)
 		if e != nil {
 			jsonError(w, 500, "Could not generate PDF.")
+			return
+		}
+		if state != "active" {
+			sendPDF(w, file, exportFilename(c))
 			return
 		}
 		token, e := randomToken()
@@ -692,6 +795,10 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 		w.Header().Set("X-Export-Token", token)
 		sendPDF(w, file, exportFilename(c))
 	case action == "confirm-export" && r.Method == "POST":
+		if state != "active" {
+			jsonError(w, 409, "Scorecard already exported.")
+			return
+		}
 		var v struct {
 			Token string `json:"token"`
 		}
@@ -702,7 +809,11 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			jsonError(w, 400, "Invalid export confirmation.")
 			return
 		}
-		result, e := db.Exec(`DELETE FROM app_scorecards WHERE id=? AND export_token=? AND export_revision=revision`, id, tokenHash(v.Token))
+		if isPassed(c) || normalize(c).Interviews["final"].Recommendation != "Hire" {
+			jsonError(w, 409, "Only candidates marked Hire can move to Completed.")
+			return
+		}
+		result, e := db.Exec(`UPDATE app_scorecards SET state='completed',updated_at=?,export_token=NULL,export_revision=NULL WHERE id=? AND state='active' AND export_token=? AND export_revision=revision`, now(), id, tokenHash(v.Token))
 		if e != nil {
 			jsonError(w, 500, "Could not complete export.")
 			return
@@ -712,10 +823,7 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			jsonError(w, 409, "Scorecard changed or export was already confirmed. Download it again.")
 			return
 		}
-		if _, e := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); e != nil {
-			log.Printf("checkpoint after export: %v", e)
-		}
-		respond(w, 200, map[string]bool{"deleted": true})
+		respond(w, 200, map[string]string{"state": "completed"})
 	default:
 		jsonError(w, 404, "Not found.")
 	}

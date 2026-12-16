@@ -112,7 +112,7 @@ func TestAvailabilityRules(t *testing.T) {
 	c := blank()
 	c.Availability["sunday"] = Availability{Start: "09:00", End: "17:00"}
 	_, missing := completeness(c)
-	if !strings.Contains(strings.Join(missing, ","), "monday availability") {
+	if !strings.Contains(strings.Join(missing, ","), "at least one available day") {
 		t.Fatalf("Sunday counted as availability: %v", missing)
 	}
 	if _, ok := normalize(c).Availability["sunday"]; ok {
@@ -127,9 +127,15 @@ func TestAvailabilityRules(t *testing.T) {
 	c.Availability["monday"] = Availability{Start: "09:30", End: "17:30"}
 	_, missing = completeness(c)
 	joined = strings.Join(missing, ",")
-	if !strings.Contains(joined, "tuesday availability") || strings.Contains(joined, "monday start time") {
-		t.Fatalf("unreviewed days were not required: %v", missing)
+	if strings.Contains(joined, "availability") || strings.Contains(joined, "available day") || strings.Contains(joined, "monday start time") {
+		t.Fatalf("one available day was not accepted: %v", missing)
 	}
+	c.Availability["monday"] = Availability{Start: "14:00", End: "13:30"}
+	_, missing = completeness(c)
+	if !strings.Contains(strings.Join(missing, ","), "monday end time after start") {
+		t.Fatalf("end before start was accepted: %v", missing)
+	}
+	c.Availability["monday"] = Availability{Start: "09:30", End: "17:30"}
 	for _, day := range days[1:] {
 		c.Availability[day] = Availability{Status: "unavailable"}
 	}
@@ -144,8 +150,8 @@ func TestAvailabilityRules(t *testing.T) {
 	}
 	c.Availability["monday"] = Availability{Status: "unavailable"}
 	_, missing = completeness(c)
-	if strings.Contains(strings.Join(missing, ","), "availability") {
-		t.Fatalf("explicitly unavailable week was rejected: %v", missing)
+	if !strings.Contains(strings.Join(missing, ","), "at least one available day") {
+		t.Fatalf("fully unavailable week was accepted: %v", missing)
 	}
 	if got := formatAvailabilityTime("17:15"); got != "5:15 PM" {
 		t.Fatalf("PDF time: %q", got)
@@ -183,6 +189,16 @@ func TestScorecardDataMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	locationID, _ := locationResult.LastInsertId()
+	previouslyPassed := blank()
+	face := previouslyPassed.Interviews["face_to_face"]
+	face.Recommendation = "Do not Hire"
+	previouslyPassed.Interviews["face_to_face"] = face
+	raw, _ = json.Marshal(previouslyPassed)
+	passedResult, err := db.Exec(`INSERT INTO app_scorecards(data,revision,updated_at) VALUES(?,1,?)`, string(raw), now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	passedID, _ := passedResult.LastInsertId()
 	db.Close()
 	if err := initDB(path, "admin", testAdminPassword); err != nil {
 		t.Fatal(err)
@@ -200,6 +216,10 @@ func TestScorecardDataMigration(t *testing.T) {
 	got, revision, err = getCard(locationID)
 	if err != nil || revision != 2 || got.Location != "Southroads" {
 		t.Fatalf("location-only migration failed: revision %d, location %q, %v", revision, got.Location, err)
+	}
+	var state string
+	if err := db.QueryRow(`SELECT state FROM app_scorecards WHERE id=?`, passedID).Scan(&state); err != nil || state != "passed" {
+		t.Fatalf("existing Do Not Hire scorecard was not moved to Passed: %q, %v", state, err)
 	}
 }
 func TestSplitCandidateFields(t *testing.T) {
@@ -302,12 +322,18 @@ func TestHTTPWorkflow(t *testing.T) {
 		t.Fatalf("create: %s", created.Body.String())
 	}
 	var item struct {
-		ID       int64  `json:"id"`
-		Revision int    `json:"revision"`
-		Stage    string `json:"stage"`
+		ID       int64     `json:"id"`
+		Revision int       `json:"revision"`
+		Stage    string    `json:"stage"`
+		Card     Scorecard `json:"card"`
 	}
 	if err := json.Unmarshal(created.Body.Bytes(), &item); err != nil || item.Stage != "New" {
 		t.Fatalf("create data: %s %v", created.Body.String(), err)
+	}
+	for _, day := range days {
+		if item.Card.Availability[day].Status != "unavailable" {
+			t.Fatalf("new scorecard %s is not unavailable: %+v", day, item.Card.Availability[day])
+		}
 	}
 	path := "/api/scorecards/" + strconv.FormatInt(item.ID, 10)
 	incomplete := call("POST", path+"/export", map[string]any{}, cookie, identity.CSRF)
@@ -368,14 +394,89 @@ func TestHTTPWorkflow(t *testing.T) {
 	if stillHere.Code != 200 {
 		t.Fatal("export deleted before confirmation")
 	}
+	if listing := call("GET", "/api/scorecards", nil, cookie, ""); !strings.Contains(listing.Body.String(), `"state":"active"`) {
+		t.Fatalf("Hire candidate left Candidates before export confirmation: %s", listing.Body.String())
+	}
 	confirm := call("POST", path+"/confirm-export", map[string]string{"token": token}, cookie, identity.CSRF)
 	if confirm.Code != 200 {
 		t.Fatalf("confirm: %s", confirm.Body.String())
 	}
-	gone := call("GET", path, nil, cookie, "")
-	if gone.Code != 404 {
-		t.Fatalf("scorecard remains after confirmation: %d", gone.Code)
+	retained := call("GET", path, nil, cookie, "")
+	if retained.Code != 200 {
+		t.Fatalf("completed scorecard missing: %d", retained.Code)
 	}
+	listing := call("GET", "/api/scorecards", nil, cookie, "")
+	if !strings.Contains(listing.Body.String(), `"state":"completed"`) {
+		t.Fatalf("completed scorecard not listed: %s", listing.Body.String())
+	}
+	if reexport := call("POST", path+"/export", map[string]any{}, cookie, identity.CSRF); reexport.Code != 200 || !bytes.HasPrefix(reexport.Body.Bytes(), []byte("%PDF-")) || reexport.Header().Get("X-Export-Token") != "" {
+		t.Fatalf("completed scorecard cannot re-export: %d", reexport.Code)
+	}
+	if out := call("DELETE", path, map[string]int{"revision": 2}, cookie, identity.CSRF); out.Code != 200 {
+		t.Fatalf("completed scorecard could not move to graveyard: %s", out.Body.String())
+	}
+	if out := call("POST", path+"/export", map[string]any{}, cookie, identity.CSRF); out.Code != 409 {
+		t.Fatalf("graveyard scorecard exported: %d", out.Code)
+	}
+	passed := call("POST", "/api/scorecards", map[string]any{}, cookie, identity.CSRF)
+	var passedItem struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(passed.Body.Bytes(), &passedItem); err != nil {
+		t.Fatal(err)
+	}
+	passedPath := "/api/scorecards/" + strconv.FormatInt(passedItem.ID, 10)
+	passedFinal := c.Interviews["final"]
+	passedFinal.Recommendation = "Do not Hire"
+	c.Interviews["final"] = passedFinal
+	if out := call("PUT", passedPath, map[string]any{"card": c, "revision": 1}, cookie, identity.CSRF); out.Code != 200 || !strings.Contains(out.Body.String(), `"state":"passed"`) {
+		t.Fatalf("Do Not Hire candidate did not move to Passed on save: %s", out.Body.String())
+	}
+	passedExport := call("POST", passedPath+"/export", map[string]any{}, cookie, identity.CSRF)
+	if passedExport.Code != 200 || passedExport.Header().Get("X-Export-Token") != "" {
+		t.Fatalf("passed re-export should not require confirmation: %s", passedExport.Body.String())
+	}
+	if out := call("POST", passedPath+"/confirm-export", map[string]string{"token": strings.Repeat("a", 64)}, cookie, identity.CSRF); out.Code != 409 {
+		t.Fatalf("Passed candidate accepted export confirmation: %d", out.Code)
+	}
+	incompletePassed := call("POST", "/api/scorecards", map[string]any{}, cookie, identity.CSRF)
+	var incompleteItem struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(incompletePassed.Body.Bytes(), &incompleteItem); err != nil {
+		t.Fatal(err)
+	}
+	incompletePath := "/api/scorecards/" + strconv.FormatInt(incompleteItem.ID, 10)
+	incompleteCard := blank()
+	incompleteFace := incompleteCard.Interviews["face_to_face"]
+	incompleteFace.Recommendation = "Do not Hire"
+	incompleteCard.Interviews["face_to_face"] = incompleteFace
+	if out := call("PUT", incompletePath, map[string]any{"card": incompleteCard, "revision": 1}, cookie, identity.CSRF); out.Code != 200 || !strings.Contains(out.Body.String(), `"state":"passed"`) {
+		t.Fatalf("incomplete Do Not Hire candidate did not move to Passed: %s", out.Body.String())
+	}
+	if out := call("POST", incompletePath+"/export", map[string]any{}, cookie, identity.CSRF); out.Code != 422 {
+		t.Fatalf("incomplete Passed scorecard exported: %d", out.Code)
+	}
+	if out := call("DELETE", incompletePath, map[string]int{"revision": 2}, cookie, identity.CSRF); out.Code != 200 {
+		t.Fatalf("incomplete Passed scorecard did not move to Graveyard: %s", out.Body.String())
+	}
+	incompleteActive := call("POST", "/api/scorecards", map[string]any{}, cookie, identity.CSRF)
+	var activeItem struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(incompleteActive.Body.Bytes(), &activeItem); err != nil {
+		t.Fatal(err)
+	}
+	activePath := "/api/scorecards/" + strconv.FormatInt(activeItem.ID, 10)
+	if out := call("DELETE", activePath, map[string]int{"revision": 1}, cookie, identity.CSRF); out.Code != 200 {
+		t.Fatalf("incomplete active scorecard did not move to Graveyard: %s", out.Body.String())
+	}
+	var graveyardState string
+	if err := db.QueryRow(`SELECT state FROM app_scorecards WHERE id=?`, activeItem.ID).Scan(&graveyardState); err != nil || graveyardState != "graveyard" {
+		t.Fatalf("incomplete active scorecard state = %q, %v", graveyardState, err)
+	}
+	passedFinal.Recommendation = "Hire"
+	c.Interviews["final"] = passedFinal
 	second := call("POST", "/api/scorecards", map[string]any{}, cookie, identity.CSRF)
 	var secondItem struct {
 		ID int64 `json:"id"`
@@ -408,8 +509,14 @@ func TestHTTPWorkflow(t *testing.T) {
 	if out := call("DELETE", secondPath, map[string]int{"revision": 3}, editorCookie, editorIdentity.CSRF); out.Code != 200 {
 		t.Fatalf("delete scorecard: %s", out.Body.String())
 	}
+	if out := call("GET", secondPath, nil, cookie, ""); out.Code != 200 {
+		t.Fatalf("graveyard scorecard missing: %d", out.Code)
+	}
+	if out := call("POST", secondPath+"/permanent-delete", map[string]int{"revision": 3}, editorCookie, editorIdentity.CSRF); out.Code != 200 {
+		t.Fatalf("permanent delete: %s", out.Body.String())
+	}
 	if out := call("GET", secondPath, nil, cookie, ""); out.Code != 404 {
-		t.Fatalf("deleted scorecard remained: %d", out.Code)
+		t.Fatalf("permanently deleted scorecard remained: %d", out.Code)
 	}
 }
 
