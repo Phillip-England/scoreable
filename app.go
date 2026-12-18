@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,6 +26,7 @@ import (
 )
 
 var db *sql.DB
+var adminName, adminSecret string
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{1,31}$`)
 
 func initDB(path, adminUsername, adminPassword string) error {
@@ -41,7 +43,9 @@ func initDB(path, adminUsername, adminPassword string) error {
 	conn.SetMaxOpenConns(1)
 	for _, q := range []string{
 		`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`, `PRAGMA secure_delete=ON`,
-		`CREATE TABLE IF NOT EXISTS app_users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','user')), created_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS app_users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','user')), first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS admin_profile (id INTEGER PRIMARY KEY CHECK(id=1), first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS app_sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS app_scorecards (id INTEGER PRIMARY KEY, data TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, updated_by INTEGER REFERENCES app_users(id), export_token TEXT, export_revision INTEGER)`,
 	} {
@@ -87,7 +91,7 @@ func initDB(path, adminUsername, adminPassword string) error {
 		conn.Close()
 		return err
 	}
-	hasEmail, hasUsername := false, false
+	hasEmail, hasUsername, hasFirstName, hasLastName := false, false, false, false
 	for columns.Next() {
 		var cid, notNull, primaryKey int
 		var name, kind string
@@ -103,6 +107,12 @@ func initDB(path, adminUsername, adminPassword string) error {
 		if name == "username" {
 			hasUsername = true
 		}
+		if name == "first_name" {
+			hasFirstName = true
+		}
+		if name == "last_name" {
+			hasLastName = true
+		}
 	}
 	if err = columns.Err(); err != nil {
 		columns.Close()
@@ -112,6 +122,18 @@ func initDB(path, adminUsername, adminPassword string) error {
 	columns.Close()
 	if hasEmail && !hasUsername {
 		if _, err = conn.Exec(`ALTER TABLE app_users RENAME COLUMN email TO username`); err != nil {
+			conn.Close()
+			return err
+		}
+	}
+	if !hasFirstName {
+		if _, err = conn.Exec(`ALTER TABLE app_users ADD COLUMN first_name TEXT NOT NULL DEFAULT ''`); err != nil {
+			conn.Close()
+			return err
+		}
+	}
+	if !hasLastName {
+		if _, err = conn.Exec(`ALTER TABLE app_users ADD COLUMN last_name TEXT NOT NULL DEFAULT ''`); err != nil {
 			conn.Close()
 			return err
 		}
@@ -188,35 +210,42 @@ func initDB(path, adminUsername, adminPassword string) error {
 			return err
 		}
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
-	if err != nil {
-		conn.Close()
-		return err
-	}
-	_, err = conn.Exec(`INSERT INTO app_users(username,password_hash,role,created_at) VALUES(?,?,'admin',?) ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash, role='admin'`, strings.ToLower(strings.TrimSpace(adminUsername)), hash, now())
-	if err != nil {
-		conn.Close()
-		return err
-	}
-	// A moved bootstrap account must not leave the previous admin with access.
+	// Remove legacy bootstrap accounts and their sessions. Credentials now live only in the environment.
 	for _, q := range []string{
-		`UPDATE app_scorecards SET updated_by=NULL WHERE updated_by IN (SELECT id FROM app_users WHERE role='admin' AND username<>?)`,
-		`DELETE FROM app_sessions WHERE user_id IN (SELECT id FROM app_users WHERE role='admin' AND username<>?)`,
-		`DELETE FROM app_users WHERE role='admin' AND username<>?`,
+		`DELETE FROM app_sessions WHERE user_id IN (SELECT id FROM app_users WHERE role='admin')`,
+		`UPDATE app_scorecards SET updated_by=NULL WHERE updated_by IN (SELECT id FROM app_users WHERE role='admin')`,
+		`DELETE FROM app_users WHERE role='admin'`,
+		`DELETE FROM admin_sessions`,
+		`INSERT OR IGNORE INTO admin_profile(id) VALUES(1)`,
 	} {
-		if _, err = conn.Exec(q, strings.ToLower(strings.TrimSpace(adminUsername))); err != nil {
+		if _, err = conn.Exec(q); err != nil {
 			conn.Close()
 			return err
 		}
 	}
-	// A changed bootstrap password invalidates existing sessions on restart.
-	_, err = conn.Exec(`DELETE FROM app_sessions WHERE user_id=(SELECT id FROM app_users WHERE username=?)`, strings.ToLower(strings.TrimSpace(adminUsername)))
-	if err != nil {
-		conn.Close()
-		return err
-	}
+	adminName, adminSecret = strings.ToLower(strings.TrimSpace(adminUsername)), adminPassword
 	db = conn
 	return nil
+}
+func nullableUser(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
+}
+func loadProfile(id int64, first, last *string) error {
+	if id == 0 {
+		return db.QueryRow(`SELECT first_name,last_name FROM admin_profile WHERE id=1`).Scan(first, last)
+	}
+	return db.QueryRow(`SELECT first_name,last_name FROM app_users WHERE id=?`, id).Scan(first, last)
+}
+func saveProfile(id int64, first, last string) error {
+	if id == 0 {
+		_, err := db.Exec(`INSERT INTO admin_profile(id,first_name,last_name) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET first_name=excluded.first_name,last_name=excluded.last_name`, first, last)
+		return err
+	}
+	_, err := db.Exec(`UPDATE app_users SET first_name=?,last_name=? WHERE id=?`, first, last, id)
+	return err
 }
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 func randomToken() (string, error) {
@@ -246,7 +275,7 @@ func randomUsername() (string, error) {
 	}
 	return first[a.Int64()] + second[b.Int64()], nil
 }
-func createGeneratedUser() (int64, string, string, error) {
+func createGeneratedUser(firstName, lastName string) (int64, string, string, error) {
 	password, err := randomPassword()
 	if err != nil {
 		return 0, "", "", err
@@ -275,7 +304,7 @@ func createGeneratedUser() (int64, string, string, error) {
 		if err != sql.ErrNoRows {
 			return 0, "", "", err
 		}
-		result, err := db.Exec(`INSERT OR IGNORE INTO app_users(username,password_hash,role,created_at) VALUES(?,?,'user',?)`, username, hash, now())
+		result, err := db.Exec(`INSERT OR IGNORE INTO app_users(username,password_hash,role,first_name,last_name,created_at) VALUES(?,?,'user',?,?,?)`, username, hash, firstName, lastName, now())
 		if err != nil {
 			return 0, "", "", err
 		}
@@ -313,6 +342,9 @@ func currentUser(r *http.Request) (int64, string, string, string, bool) {
 	}
 	var id int64
 	var username, role, csrf string
+	if err := db.QueryRow(`SELECT csrf_token FROM admin_sessions WHERE token_hash=? AND expires_at>?`, tokenHash(c.Value), now()).Scan(&csrf); err == nil {
+		return 0, adminName, "admin", csrf, true
+	}
 	err = db.QueryRow(`SELECT u.id,u.username,u.role,s.csrf_token FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`, tokenHash(c.Value), now()).Scan(&id, &username, &role, &csrf)
 	return id, username, role, csrf, err == nil
 }
@@ -326,8 +358,15 @@ func login(w http.ResponseWriter, r *http.Request) {
 	}
 	var id int64
 	var hash []byte
-	err := db.QueryRow(`SELECT id,password_hash FROM app_users WHERE lower(username)=?`, strings.ToLower(strings.TrimSpace(v.Username))).Scan(&id, &hash)
-	if err != nil || bcrypt.CompareHashAndPassword(hash, []byte(v.Password)) != nil {
+	isAdmin := strings.EqualFold(strings.TrimSpace(v.Username), adminName)
+	valid := false
+	if isAdmin {
+		valid = len(v.Password) == len(adminSecret) && subtle.ConstantTimeCompare([]byte(v.Password), []byte(adminSecret)) == 1
+	} else {
+		err := db.QueryRow(`SELECT id,password_hash FROM app_users WHERE lower(username)=? AND role='user'`, strings.ToLower(strings.TrimSpace(v.Username))).Scan(&id, &hash)
+		valid = err == nil && bcrypt.CompareHashAndPassword(hash, []byte(v.Password)) == nil
+	}
+	if !valid {
 		jsonError(w, 401, "Invalid username or password.")
 		return
 	}
@@ -342,7 +381,12 @@ func login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expiry := time.Now().Add(12 * time.Hour).UTC().Format(time.RFC3339Nano)
-	if _, e = db.Exec(`INSERT INTO app_sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)`, tokenHash(token), id, csrf, expiry); e != nil {
+	if isAdmin {
+		_, e = db.Exec(`INSERT INTO admin_sessions(token_hash,csrf_token,expires_at) VALUES(?,?,?)`, tokenHash(token), csrf, expiry)
+	} else {
+		_, e = db.Exec(`INSERT INTO app_sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)`, tokenHash(token), id, csrf, expiry)
+	}
+	if e != nil {
 		jsonError(w, 500, "Could not start session.")
 		return
 	}
@@ -452,6 +496,19 @@ func interviewMissing(x Interview, label, interviewStage string, missing *[]stri
 		}
 	}
 	return len(*missing) == before
+}
+func interviewFormComplete(x Interview, stage string) bool {
+	validRecommendation := stage == "face_to_face" && (x.Recommendation == "Move to Final Interview" || x.Recommendation == "Do not Hire") || stage == "final" && (x.Recommendation == "Hire" || x.Recommendation == "Do not Hire")
+	if !validRecommendation || x.Comments == "" {
+		return false
+	}
+	for _, comp := range competencies {
+		a := x.Answers[comp.Key]
+		if !strings.Contains("|A|B|C|D|F|", "|"+a.Score+"|") || a.Score == "" || a.Comments == "" {
+			return false
+		}
+	}
+	return true
 }
 func getCard(id int64) (Scorecard, int, error) {
 	var raw string
@@ -580,37 +637,83 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case p == "/api/backup" && r.Method == "GET" && role == "admin":
+		exportBackup(w)
+	case p == "/api/backup" && r.Method == "POST" && role == "admin":
+		importBackup(w, r)
 	case p == "/api/me" && r.Method == "GET":
-		respond(w, 200, map[string]any{"username": username, "role": role, "csrf": csrf})
+		var firstName, lastName string
+		if e := loadProfile(uid, &firstName, &lastName); e != nil {
+			jsonError(w, 500, "Could not load profile.")
+			return
+		}
+		respond(w, 200, map[string]any{"username": username, "role": role, "csrf": csrf, "first_name": firstName, "last_name": lastName})
+	case p == "/api/me" && r.Method == "PUT":
+		var v struct {
+			FirstName string `json:"first_name"`
+			LastName  string `json:"last_name"`
+		}
+		if !readJSON(w, r, &v) {
+			return
+		}
+		firstName, lastName := trim(v.FirstName, 60), trim(v.LastName, 60)
+		if firstName == "" || lastName == "" {
+			jsonError(w, 400, "First name and last name are required.")
+			return
+		}
+		if e := saveProfile(uid, firstName, lastName); e != nil {
+			jsonError(w, 500, "Could not save profile.")
+			return
+		}
+		respond(w, 200, map[string]string{"first_name": firstName, "last_name": lastName})
 	case p == "/api/logout" && r.Method == "POST":
 		if c, e := r.Cookie("scoreable_session"); e == nil {
 			_, _ = db.Exec(`DELETE FROM app_sessions WHERE token_hash=?`, tokenHash(c.Value))
+			_, _ = db.Exec(`DELETE FROM admin_sessions WHERE token_hash=?`, tokenHash(c.Value))
 		}
 		sessionCookie(w, r, "", -1)
 		respond(w, 200, map[string]bool{"ok": true})
 	case p == "/api/users" && r.Method == "GET" && role == "admin":
-		rows, e := db.Query(`SELECT id,username,role FROM app_users ORDER BY username`)
+		var af, al string
+		if e := loadProfile(0, &af, &al); e != nil {
+			jsonError(w, 500, "Could not load admin profile.")
+			return
+		}
+		rows, e := db.Query(`SELECT id,username,role,first_name,last_name FROM app_users ORDER BY username`)
 		if e != nil {
 			jsonError(w, 500, "Could not list users.")
 			return
 		}
 		defer rows.Close()
 		users := []any{}
+		users = append(users, map[string]any{"id": 0, "username": adminName, "role": "admin", "first_name": af, "last_name": al})
 		for rows.Next() {
 			var id int64
-			var em, rl string
-			if rows.Scan(&id, &em, &rl) == nil {
-				users = append(users, map[string]any{"id": id, "username": em, "role": rl})
+			var em, rl, firstName, lastName string
+			if rows.Scan(&id, &em, &rl, &firstName, &lastName) == nil {
+				users = append(users, map[string]any{"id": id, "username": em, "role": rl, "first_name": firstName, "last_name": lastName})
 			}
 		}
 		respond(w, 200, users)
 	case p == "/api/users" && r.Method == "POST" && role == "admin":
-		id, username, password, e := createGeneratedUser()
+		var v struct {
+			FirstName string `json:"first_name"`
+			LastName  string `json:"last_name"`
+		}
+		if !readJSON(w, r, &v) {
+			return
+		}
+		firstName, lastName := trim(v.FirstName, 60), trim(v.LastName, 60)
+		if firstName == "" || lastName == "" {
+			jsonError(w, 400, "First name and last name are required.")
+			return
+		}
+		id, username, password, e := createGeneratedUser(firstName, lastName)
 		if e != nil {
 			jsonError(w, 500, "Could not create user.")
 			return
 		}
-		respond(w, 201, map[string]any{"id": id, "username": username, "password": password})
+		respond(w, 201, map[string]any{"id": id, "username": username, "password": password, "first_name": firstName, "last_name": lastName})
 	case strings.HasPrefix(p, "/api/users/") && role == "admin" && (r.Method == "PUT" || r.Method == "DELETE"):
 		manageUser(w, r, strings.TrimPrefix(p, "/api/users/"))
 	case p == "/api/scorecards" && r.Method == "GET":
@@ -642,7 +745,7 @@ func appAPI(w http.ResponseWriter, r *http.Request) {
 			c.Availability[day] = Availability{Status: "unavailable"}
 		}
 		raw, _ := json.Marshal(c)
-		result, e := db.Exec(`INSERT INTO app_scorecards(data,updated_at,updated_by) VALUES(?,?,?)`, string(raw), now(), uid)
+		result, e := db.Exec(`INSERT INTO app_scorecards(data,updated_at,updated_by) VALUES(?,?,?)`, string(raw), now(), nullableUser(uid))
 		if e != nil {
 			jsonError(w, 500, "Could not create scorecard.")
 			return
@@ -680,8 +783,9 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			return
 		}
 		var v struct {
-			Card     Scorecard `json:"card"`
-			Revision int       `json:"revision"`
+			Card           Scorecard `json:"card"`
+			Revision       int       `json:"revision"`
+			TimezoneOffset int       `json:"timezone_offset"`
 		}
 		if !readJSON(w, r, &v) {
 			return
@@ -690,13 +794,37 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			respond(w, 409, cardPayload(id, c, rev, state))
 			return
 		}
-		c = normalize(v.Card)
+		if v.TimezoneOffset < -840 || v.TimezoneOffset > 840 {
+			jsonError(w, 400, "Invalid timezone offset.")
+			return
+		}
+		updated := normalize(v.Card)
+		for _, stage := range []string{"face_to_face", "final"} {
+			previous := c.Interviews[stage]
+			interview := updated.Interviews[stage]
+			interview.Date, interview.Interviewer = previous.Date, previous.Interviewer
+			if interviewFormComplete(interview, stage) && (!interviewFormComplete(previous, stage) || previous.Date == "" || previous.Interviewer == "") {
+				var firstName, lastName string
+				if e := loadProfile(uid, &firstName, &lastName); e != nil {
+					jsonError(w, 500, "Could not load profile.")
+					return
+				}
+				if firstName == "" || lastName == "" {
+					jsonError(w, 422, "Add your first and last name in Settings before completing an interview.")
+					return
+				}
+				interview.Interviewer = firstName + " " + lastName
+				interview.Date = time.Now().UTC().Add(-time.Duration(v.TimezoneOffset) * time.Minute).Format("2006-01-02")
+			}
+			updated.Interviews[stage] = interview
+		}
+		c = updated
 		nextState := "active"
 		if isPassed(c) {
 			nextState = "passed"
 		}
 		raw, _ := json.Marshal(c)
-		result, e := db.Exec(`UPDATE app_scorecards SET data=?,revision=revision+1,updated_at=?,updated_by=?,state=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=? AND state='active'`, string(raw), now(), uid, nextState, id, rev)
+		result, e := db.Exec(`UPDATE app_scorecards SET data=?,revision=revision+1,updated_at=?,updated_by=?,state=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=? AND state='active'`, string(raw), now(), nullableUser(uid), nextState, id, rev)
 		if e != nil {
 			jsonError(w, 500, "Could not save scorecard.")
 			return
@@ -734,6 +862,39 @@ func cardAPI(w http.ResponseWriter, r *http.Request, uid, id int64, action strin
 			return
 		}
 		respond(w, 200, map[string]bool{"ok": true})
+	case action == "resurrect" && r.Method == "POST":
+		if state != "passed" {
+			jsonError(w, 409, "Only passed candidates can be resurrected.")
+			return
+		}
+		var v struct {
+			Revision int `json:"revision"`
+		}
+		if !readJSON(w, r, &v) {
+			return
+		}
+		if v.Revision != rev {
+			jsonError(w, 409, "This scorecard changed. Refresh the queue and try again.")
+			return
+		}
+		for _, stage := range []string{"face_to_face", "final"} {
+			interview := c.Interviews[stage]
+			if strings.EqualFold(interview.Recommendation, "Do not Hire") {
+				interview.Recommendation = ""
+				c.Interviews[stage] = interview
+			}
+		}
+		raw, _ := json.Marshal(c)
+		result, e := db.Exec(`UPDATE app_scorecards SET data=?,state='active',revision=revision+1,updated_at=?,updated_by=?,export_token=NULL,export_revision=NULL WHERE id=? AND revision=? AND state='passed'`, string(raw), now(), nullableUser(uid), id, rev)
+		if e != nil {
+			jsonError(w, 500, "Could not resurrect candidate.")
+			return
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			jsonError(w, 409, "This scorecard changed. Refresh the queue and try again.")
+			return
+		}
+		respond(w, 200, cardPayload(id, c, rev+1, "active"))
 	case action == "permanent-delete" && r.Method == "POST":
 		if state != "graveyard" {
 			jsonError(w, 409, "Only graveyard scorecards can be permanently deleted.")

@@ -16,6 +16,15 @@ const grade = answers => {
   const average = values.reduce((sum, value) => sum + value, 0) / values.length;
   return {letter: ['F', 'D', 'C', 'B', 'A'][Math.round(average)], average: average.toFixed(1), count: values.length};
 };
+const interviewItems = (interview, section) => [
+  (section === 'face_to_face' ? ['Move to Final Interview', 'Do not Hire'] : ['Hire', 'Do not Hire']).includes(interview.recommendation),
+  !!String(interview.comments || '').trim(),
+  ...keys.flatMap(key => [Object.hasOwn(points, interview.answers?.[key]?.score), !!String(interview.answers?.[key]?.comments || '').trim()])
+];
+const interviewComplete = (interview, section) => interviewItems(interview, section).every(Boolean);
+const attributionText = (interview, section) => interviewComplete(interview, section) && interview.date && interview.interviewer
+  ? `Completed ${interview.date} by ${interview.interviewer}`
+  : 'Your name and the completion date will be recorded when this interview is complete.';
 const toTimeValue = value => {
   const raw = String(value || '').trim();
   const twentyFour = raw.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
@@ -53,7 +62,7 @@ const clone = value => structuredClone(value);
 const valueAt = (obj, path) => path.split('.').reduce((v, key) => v?.[key], obj);
 function putAt(obj, path, value) { const parts = path.split('.'); let target = obj; for (const key of parts.slice(0, -1)) target = target[key] ??= {}; target[parts.at(-1)] = value; }
 function changed(path) { dirty.add(path); syncExportState(); syncSectionProgress(); clearTimeout(saveTimer); saveTimer = setTimeout(() => saveCard().catch(cause => status(cause.message, true)), 650); }
-async function api(path, options = {}) { const response = await fetch(path, {...options, headers: {...(options.body instanceof FormData ? {} : {'Content-Type':'application/json'}), ...(csrf ? {'X-CSRF-Token':csrf} : {}), ...options.headers}}); if (response.status === 401 && path !== '/api/login') { account = null; card = null; render(); throw Error('Session expired. Please sign in.'); } return response; }
+async function api(path, options = {}) { const response = await fetch(path, {...options, headers: {...(options.body instanceof FormData ? {} : {'Content-Type':'application/json'}), ...(csrf ? {'X-CSRF-Token':csrf} : {}), ...options.headers}}); if (response.status === 401 && path !== '/api/login') { account = null; card = null; status(''); render(); throw Error('Session expired. Please sign in.'); } return response; }
 async function jsonResponse(response) { const data = await response.json(); if (!response.ok) throw Error(data.error || 'Request failed.'); return data; }
 function cardFromPayload(data) { cardId = data.id; revision = data.revision; card = prepareCard(data.card); savedCard = clone(card); stage = data.stage; missing = data.missing || []; dirty.clear(); copySource = ''; selectedDay = ''; }
 async function saveCard() {
@@ -61,19 +70,20 @@ async function saveCard() {
   if (saving) { await saving; if (dirty.size) return saveCard(); return; }
   const paths = [...dirty], draft = clone(savedCard), base = clone(savedCard), previous = revision; for (const path of paths) putAt(draft,path,valueAt(card,path));
   saving = (async () => {
-    let merged = false; let response = await api(`/api/scorecards/${cardId}`, {method:'PUT', body:JSON.stringify({card:draft,revision:previous})});
+    let merged = false; let response = await api(`/api/scorecards/${cardId}`, {method:'PUT', body:JSON.stringify({card:draft,revision:previous,timezone_offset:new Date().getTimezoneOffset()})});
     if (response.status === 409) {
       merged = true; const latest = await response.json();
       if (latest.state === 'passed') { dirty.clear(); card = null; cardId = null; queue = await jsonResponse(await api('/api/scorecards')); render(); status('Candidate moved to Passed.'); return; }
       const overlap = paths.filter(path => path !== 'last_section' && JSON.stringify(valueAt(base,path)) !== JSON.stringify(valueAt(latest.card,path)));
       if (overlap.length) { showDialog(`<h2>Shared edit conflict</h2><p>Another person changed ${overlap.length === 1 ? 'the same field' : 'some of the same fields'}. Your edit is still on screen. Reload this scorecard to review the latest saved version.</p><div class="dialog-actions"><button type="button" id="keep-edit">Keep my edit on screen</button><button type="button" id="reload-card" class="primary">Reload saved version</button></div>`); root.querySelector('#keep-edit').onclick=closeDialog; root.querySelector('#reload-card').onclick=async()=>{ closeDialog(); await openCard(cardId); }; throw Error('Shared edit conflict. Review the dialog.'); }
       for (const path of paths) putAt(latest.card,path,valueAt(draft,path));
-      response = await api(`/api/scorecards/${cardId}`, {method:'PUT',body:JSON.stringify({card:latest.card,revision:latest.revision})});
+      response = await api(`/api/scorecards/${cardId}`, {method:'PUT',body:JSON.stringify({card:latest.card,revision:latest.revision,timezone_offset:new Date().getTimezoneOffset()})});
       if (response.status === 409) throw Error('The scorecard changed again. Reload and try saving.');
     }
     const data = await jsonResponse(response); revision = data.revision; savedCard = clone(prepareCard(data.card)); stage = data.stage; missing = data.missing || [];
     for (const path of paths) if (JSON.stringify(valueAt(card,path)) === JSON.stringify(valueAt(draft,path))) dirty.delete(path); if (!dirty.size) card = clone(savedCard); if (merged && !dirty.size) { render(); status('Merged your changes with a teammate’s update.'); }
     if (data.state === 'passed') { card = null; cardId = null; queue = await jsonResponse(await api('/api/scorecards')); render(); status('Candidate moved to Passed.'); }
+    updateInterviewAttribution();
     syncExportState(); syncSectionProgress();
   })();
   try { await saving; } finally { saving = null; syncExportState(); }
@@ -147,19 +157,7 @@ function sectionProgress(section) {
     return {done: availabilityReady(card.availability) ? 1 : 0, total: 1};
   }
   const interview = card.interviews?.[section] || {};
-  const date = interview.date || '';
-  let validDate = false;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    const parsed = new Date(`${date}T00:00:00Z`);
-    validDate = !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
-  }
-  const items = [
-    validDate,
-    !!String(interview.interviewer || '').trim(),
-    (section === 'face_to_face' ? ['Move to Final Interview', 'Do not Hire'] : ['Hire', 'Do not Hire']).includes(interview.recommendation),
-    !!String(interview.comments || '').trim(),
-    ...keys.flatMap(key => [Object.hasOwn(points, interview.answers?.[key]?.score), !!String(interview.answers?.[key]?.comments || '').trim()])
-  ];
+  const items = interviewItems(interview, section);
   return {done: items.filter(Boolean).length, total: items.length};
 }
 function syncSectionProgress() {
@@ -169,12 +167,17 @@ function syncSectionProgress() {
     button.setAttribute('aria-label', `${pages.find(([key]) => key === button.dataset.page)[1]}, ${done} of ${total} items complete`);
   });
 }
+function updateInterviewAttribution() {
+  if (!card || !['face_to_face', 'final'].includes(page)) return;
+  const summary = root.querySelector('#interview-attribution');
+  if (summary) summary.textContent = attributionText(card.interviews[page], page);
+}
 
 function sectionHasData(section) {
   if (section === 'candidate') return !![card.candidate_name, card.phone, card.location, card.pay_band, card.pay_rate].some(Boolean);
   if (section === 'availability') return days.some(day => Object.hasOwn(card.availability || {}, day));
   const interview = card.interviews?.[section] || {};
-  return !![interview.interviewer, interview.recommendation, interview.comments, ...keys.flatMap(key => [interview.answers?.[key]?.score, interview.answers?.[key]?.comments])].some(Boolean);
+  return !![interview.recommendation, interview.comments, ...keys.flatMap(key => [interview.answers?.[key]?.score, interview.answers?.[key]?.comments])].some(Boolean);
 }
 
 function firstEmpty() {
@@ -182,7 +185,6 @@ function firstEmpty() {
   for (const day of days) { const value=card.availability?.[day]; if (value?.status === 'available') { for (const edge of ['start','end']) if (!validHalfHourTime(value[edge])) return {page:'availability', day, edge}; if (toTimeValue(value.end) <= toTimeValue(value.start)) return {page:'availability', day, edge:'end'}; } }
   if (!availabilityReady(card.availability)) return {page:'availability', day:days[0]};
   for (const stage of ['face_to_face','final']) {
-    for (const field of ['date','interviewer']) { const path=`interviews.${stage}.${field}`; if (!String(valueAt(card,path) || '').trim()) return {page:stage,path}; }
     for (const key of keys) for (const field of ['score','comments']) { const path=`interviews.${stage}.answers.${key}.${field}`; if (!String(valueAt(card,path) || '').trim()) return {page:stage,path}; }
     const notesPath=`interviews.${stage}.comments`; if (!String(valueAt(card,notesPath) || '').trim()) return {page:stage,path:notesPath};
     const recommendationPath=`interviews.${stage}.recommendation`; if (!String(valueAt(card,recommendationPath) || '').trim()) return {page:stage,path:recommendationPath};
@@ -195,6 +197,7 @@ function jumpToEmpty() { const target=firstEmpty(); if (!target) { status('All f
 
 function setPage(next) {
   if (next !== 'availability') copySource = '';
+  status('');
   page = next;
   render();
   window.scrollTo(0, 0);
@@ -263,7 +266,7 @@ function selectAvailabilityDay(day) {
 function interviewPage(stage) {
   const final = stage === 'final';
   const interview = card.interviews[stage];
-  return `<div class="page-heading"><h1>${final ? 'Final interview' : 'Face to face interview'}</h1></div><div class="panel interview-panel"><div class="interview-fields"><div>${input('Interview date', `interviews.${stage}.date`, interview.date, 'date')}</div><div>${input('Interviewer', `interviews.${stage}.interviewer`, interview.interviewer)}</div></div><div class="competency-list">${keys.map((key, i) => { const answer = interview.answers[key] || {}; return `<div class="competency"><div class="competency-title"><span>${String(i + 1).padStart(2, '0')}</span><h3>${names[i]}</h3></div><div class="competency-score">${scoreSelect(`interviews.${stage}.answers.${key}.score`, answer.score, names[i])}</div><div class="competency-notes">${area('Notes', `interviews.${stage}.answers.${key}.comments`, answer.comments, 1)}</div></div>`; }).join('')}</div><div class="interview-comments">${area('Interview notes', `interviews.${stage}.comments`, interview.comments)}</div><div class="interview-recommendation"><div>${select('Recommendation', `interviews.${stage}.recommendation`, interview.recommendation, (final ? ['Hire', 'Do not Hire'] : ['Move to Final Interview', 'Do not Hire']))}</div></div></div>`;
+  return `<div class="page-heading"><h1>${final ? 'Final interview' : 'Face to face interview'}</h1></div><div class="panel interview-panel"><div class="interview-fields"><p id="interview-attribution">${esc(attributionText(interview, stage))}</p></div><div class="competency-list">${keys.map((key, i) => { const answer = interview.answers[key] || {}; return `<div class="competency"><div class="competency-title"><span>${String(i + 1).padStart(2, '0')}</span><h3>${names[i]}</h3></div><div class="competency-score">${scoreSelect(`interviews.${stage}.answers.${key}.score`, answer.score, names[i])}</div><div class="competency-notes">${area('Notes', `interviews.${stage}.answers.${key}.comments`, answer.comments, 1)}</div></div>`; }).join('')}</div><div class="interview-comments">${area('Interview notes', `interviews.${stage}.comments`, interview.comments)}</div><div class="interview-recommendation"><div>${select('Recommendation', `interviews.${stage}.recommendation`, interview.recommendation, (final ? ['Hire', 'Do not Hire'] : ['Move to Final Interview', 'Do not Hire']))}</div></div></div>`;
 }
 
 function sizeCompetencyNote(element) {
@@ -315,7 +318,7 @@ function bindShell() {
   }
   root.querySelectorAll('[data-view]').forEach(button => button.onclick = async () => {
     if (card) await saveCard();
-    card = null; cardId = null; selectedCandidateId = null; view = button.dataset.view;
+    card = null; cardId = null; selectedCandidateId = null; view = button.dataset.view; status('');
     window.location.hash = `#/${view}`;
     if (view === 'team') users = await jsonResponse(await api('/api/users'));
     else if (view !== 'settings') queue = await jsonResponse(await api('/api/scorecards'));
@@ -326,6 +329,7 @@ function bindShell() {
 const stageClass = value => ({'New':'new','Awaiting face to face':'face','Awaiting final interview':'final','Ready to export':'ready'}[value] || 'new');
 const queueStageLabel = value => value;
 const tombstoneIcon = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 16V8a5 5 0 0 1 10 0v8M3 16h14M8 9h4m-2-2v5"/></svg>';
+const resurrectIcon = '<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M10 2v16M3 8h14"/></svg>';
 const canExport = item => (item.state === 'active' && item.stage === 'Ready to export') || item.state === 'completed' || (item.state === 'passed' && item.missing_count === 0);
 function queueRow(item) {
   const name=item.name||'New candidate', active=item.state==='active';
@@ -339,12 +343,20 @@ function renderQueueToolbar() {
   if (!selected) selectedCandidateId=null;
   const newButton=view==='candidates'?'<button type="button" id="new-card" class="queue-icon-button" aria-label="New candidate" title="New candidate"><span aria-hidden="true">+</span></button>':'';
   const deleteButton=selected?`<button type="button" id="delete-selected" class="queue-icon-button ${selected.state==='graveyard'?'danger-button':''}" title="${selected.state==='graveyard'?'Delete forever':'Move to graveyard'}" aria-label="${selected.state==='graveyard'?'Delete forever':'Move to graveyard'} ${esc(selected.name||'New candidate')}">${selected.state==='graveyard'?clearIcon:tombstoneIcon}</button>`:'';
+  const resurrectButton=selected?.state==='passed'?`<button type="button" id="resurrect-selected" class="queue-icon-button" title="Resurrect candidate" aria-label="Resurrect ${esc(selected.name||'New candidate')}">${resurrectIcon}</button>`:'';
   const actions=selected?`<div class="queue-toolbar-actions">${selected.state==='active'?'<button type="button" id="open-selected" class="primary">Interview</button>':''}${canExport(selected)?'<button type="button" id="export-selected" class="export-action">Export</button>':''}</div>`:'';
-  toolbar.innerHTML=newButton+deleteButton+actions;
-  toolbar.querySelector('#new-card')?.addEventListener('click',async()=>{try{const data=await jsonResponse(await api('/api/scorecards',{method:'POST',body:'{}'}));selectedCandidateId=null;cardFromPayload(data);page='candidate';render();focusEmpty(firstEmpty());}catch(cause){status(cause.message,true)}});
+  toolbar.innerHTML=newButton+resurrectButton+deleteButton+actions;
+  toolbar.querySelector('#new-card')?.addEventListener('click',async()=>{try{const data=await jsonResponse(await api('/api/scorecards',{method:'POST',body:'{}'}));selectedCandidateId=null;cardFromPayload(data);page='candidate';status('');render();focusEmpty(firstEmpty());}catch(cause){status(cause.message,true)}});
   toolbar.querySelector('#open-selected')?.addEventListener('click',()=>openCard(selected.id));
   toolbar.querySelector('#export-selected')?.addEventListener('click',()=>exportPDF(selected.id));
   toolbar.querySelector('#delete-selected')?.addEventListener('click',()=>confirmDeleteScorecard(selected));
+  toolbar.querySelector('#resurrect-selected')?.addEventListener('click',async event=>{
+    event.currentTarget.disabled=true;
+    try {
+      await jsonResponse(await api(`/api/scorecards/${selected.id}/resurrect`,{method:'POST',body:JSON.stringify({revision:selected.revision})}));
+      selectedCandidateId=null;queue=await jsonResponse(await api('/api/scorecards'));render();status('Candidate returned to Candidates.');
+    } catch(cause) {queue=await jsonResponse(await api('/api/scorecards'));render();status(cause.message,true);}
+  });
 }
 function confirmDeleteScorecard(item) {
   const permanent=item.state==='graveyard', name=item.name||'New candidate';
@@ -360,7 +372,7 @@ function confirmDeleteScorecard(item) {
   };
 }
 function teamAccountRow(user) {
-  return `<div class="user-row"><div class="user-identity"><strong>${esc(user.username)}</strong><span>${user.role === 'admin' ? 'Administrator' : 'Team member'}</span></div>${user.role === 'admin' ? `<span class="user-managed">Managed at startup</span>` : `<div class="user-actions"><button type="button" data-reset-user="${user.id}">Reset password</button><button type="button" class="danger-button" data-delete-user="${user.id}">Delete account</button></div>`}</div>`;
+  return `<div class="user-row"><div class="user-identity"><strong>${esc([user.first_name, user.last_name].filter(Boolean).join(' ') || user.username)}</strong><span>${esc(user.username)} · ${user.role === 'admin' ? 'Administrator' : 'Team member'}</span></div>${user.role === 'admin' ? `<span class="user-managed">Managed at startup</span>` : `<div class="user-actions"><button type="button" data-reset-user="${user.id}">Reset password</button><button type="button" class="danger-button" data-delete-user="${user.id}">Delete account</button></div>`}</div>`;
 }
 function showCredentials(username, password, isReset = false) {
   showDialog(`<h2>${isReset ? 'New password ready' : 'Account created'}</h2><p>${isReset ? 'Existing sessions have ended.' : 'Give these sign-in details to your teammate.'} Copy the password now; it is only shown here.</p><div class="credential-list"><div class="credential-field"><label for="new-username">Username</label><div><input id="new-username" value="${esc(username)}" readonly><button type="button" data-copy="new-username" aria-label="Copy username">Copy</button></div></div><div class="credential-field"><label for="new-password">Password</label><div><textarea id="new-password" rows="3" readonly>${esc(password)}</textarea><button type="button" data-copy="new-password" aria-label="Copy password">Copy</button></div></div></div><div class="dialog-actions"><button type="button" id="credentials-done" class="primary">Done</button></div>`);
@@ -408,15 +420,19 @@ function syncExportState() { const next=root.querySelector('#next'); if (next &&
 function render() {
   if (!account) {
     root.innerHTML = `${chrome()}<main class="welcome"><div class="login-card"><h1>Sign in</h1><form id="login-form" class="auth-form"><label>Username<input name="username" type="text" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Sign in</button></form><p id="message" role="${error ? 'alert' : 'status'}" class="status ${error ? 'error' : 'success'}">${esc(message)}</p></div></main>`;
-    root.querySelector('#login-form').onsubmit = async event => { event.preventDefault(); const form = event.currentTarget; status(''); try { await jsonResponse(await api('/api/login',{method:'POST',body:JSON.stringify({username:form.elements.namedItem('username').value,password:form.elements.namedItem('password').value})})); message=''; error=false; await bootstrap(); } catch (cause) { status(cause.message,true); } };
+    root.querySelector('#login-form').onsubmit = async event => { event.preventDefault(); const form = event.currentTarget; status(''); try { await jsonResponse(await api('/api/login',{method:'POST',body:JSON.stringify({username:form.elements.namedItem('username').value,password:form.elements.namedItem('password').value})})); message=''; error=false; await bootstrap(true); } catch (cause) { status(cause.message,true); } };
     return;
   }
   if (!card) {
+    if (!account.first_name || !account.last_name) view = 'settings';
     if (view === 'settings') {
-      root.innerHTML = appFrame(`<main class="queue settings-page"><div class="page-heading"><h1>Settings</h1></div><section class="panel"><h2>Account information</h2><dl class="account-details"><div><dt>Username</dt><dd>${esc(account.username)}</dd></div><div><dt>Access level</dt><dd>${account.role === 'admin' ? 'Administrator' : 'Team member'}</dd></div></dl></section></main><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+      root.innerHTML = appFrame(`<main class="queue settings-page"><div class="page-heading"><h1>Settings</h1></div><section class="panel"><h2>Account information</h2>${!account.first_name || !account.last_name ? '<p>Add your name before completing interviews.</p>' : ''}<form id="profile-form" class="profile-form"><label>First name<input name="first_name" value="${esc(account.first_name)}" maxlength="60" autocomplete="given-name" required></label><label>Last name<input name="last_name" value="${esc(account.last_name)}" maxlength="60" autocomplete="family-name" required></label><button class="primary">Save name</button></form><dl class="account-details"><div><dt>Username</dt><dd>${esc(account.username)}</dd></div><div><dt>Access level</dt><dd>${account.role === 'admin' ? 'Administrator' : 'Team member'}</dd></div></dl></section></main><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+      root.querySelector('#profile-form').onsubmit = async event => { event.preventDefault(); const form=event.currentTarget; try { const data=await jsonResponse(await api('/api/me',{method:'PUT',body:JSON.stringify({first_name:form.elements.namedItem('first_name').value,last_name:form.elements.namedItem('last_name').value})})); Object.assign(account,data); users=users.map(user=>user.username===account.username?{...user,...data}:user); status('Name saved.'); } catch(cause) { status(cause.message,true); } };
     } else if (view === 'team' && account.role === 'admin') {
-      root.innerHTML = appFrame(`<main class="queue team-page"><div class="page-heading"><h1>Team accounts</h1></div><section class="panel"><div class="admin-heading"><div><h2>People with access</h2></div><span class="admin-count">${users.length} ${users.length === 1 ? 'account' : 'accounts'}</span></div><div class="user-list">${users.map(teamAccountRow).join('')}</div></section><section class="panel create-user"><h2>Add an account</h2><button type="button" id="create-user" class="primary">Create account</button></section></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
-      root.querySelector('#create-user').onclick = async event => { const button=event.currentTarget; button.disabled=true; try { const data=await jsonResponse(await api('/api/users',{method:'POST'})); users.push({id:data.id,username:data.username,role:'user'}); users.sort((a,b)=>a.username.localeCompare(b.username)); render(); showCredentials(data.username,data.password); } catch(cause){status(cause.message,true); button.disabled=false} };
+      root.innerHTML = appFrame(`<main class="queue team-page"><div class="page-heading"><h1>Team accounts</h1></div><section class="panel"><div class="admin-heading"><div><h2>People with access</h2></div><span class="admin-count">${users.length} ${users.length === 1 ? 'account' : 'accounts'}</span></div><div class="user-list">${users.map(teamAccountRow).join('')}</div></section><section class="panel"><h2>Backup and restore</h2><p>Download all scorecards and team accounts. Restore replaces the current data and signs out team members. Your admin login remains set by the server environment.</p><div class="dialog-actions"><button type="button" id="download-backup">Download backup</button><form id="restore-form"><input type="file" name="backup" accept=".json,application/json" required><button type="submit" class="danger-button">Restore backup</button></form></div></section><section class="panel create-user"><h2>Add an account</h2><form id="create-user-form" class="profile-form"><label>First name<input name="first_name" maxlength="60" autocomplete="off" required></label><label>Last name<input name="last_name" maxlength="60" autocomplete="off" required></label><button class="primary">Create account</button></form></section></main><div id="export-dialog"></div><p id="message" role="status" class="status ${error ? 'error' : 'success'}">${esc(message)}</p>`);
+      root.querySelector('#create-user-form').onsubmit = async event => { event.preventDefault(); const form=event.currentTarget, button=form.querySelector('button'); button.disabled=true; try { const data=await jsonResponse(await api('/api/users',{method:'POST',body:JSON.stringify({first_name:form.elements.namedItem('first_name').value,last_name:form.elements.namedItem('last_name').value})})); users.push({id:data.id,username:data.username,role:'user',first_name:data.first_name,last_name:data.last_name}); users.sort((a,b)=>a.username.localeCompare(b.username)); render(); showCredentials(data.username,data.password); } catch(cause){status(cause.message,true); button.disabled=false} };
+      root.querySelector('#download-backup').onclick=async()=>{try{const response=await api('/api/backup');if(!response.ok)throw Error((await response.json()).error);const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download='scoreable-backup.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),60000)}catch(cause){status(cause.message,true)}};
+      root.querySelector('#restore-form').onsubmit=async event=>{event.preventDefault();const file=event.currentTarget.elements.namedItem('backup').files[0];if(!file)return;if(!confirm('Replace all current scorecards and team accounts with this backup?'))return;try{const result=await jsonResponse(await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:file}));users=await jsonResponse(await api('/api/users'));queue=await jsonResponse(await api('/api/scorecards'));account=await jsonResponse(await api('/api/me'));render();status(`Restored ${result.scorecards} scorecards and ${result.users} team accounts.`)}catch(cause){status(cause.message,true)}};
       bindTeamControls();
     } else {
       const listPage=listPages[view]||listPages.candidates;
@@ -437,7 +453,15 @@ function render() {
   root.querySelectorAll('[data-page]').forEach(button => button.onclick = () => setPage(button.dataset.page));
   root.querySelector('#jump-empty').onclick=jumpToEmpty;
   root.querySelector('#next').onclick = () => page === 'final' ? (readyToExport() ? backQueue() : reviewMissing()) : setPage(pages[pages.findIndex(([key]) => key === page) + 1][0]);
-  root.querySelectorAll('[data-path]').forEach(element => element.addEventListener('input', () => {
+  root.querySelectorAll('[data-path]').forEach(element => element.addEventListener('input', event => {
+    if (element.dataset.path.endsWith('.recommendation') && element.value === 'Do not Hire' && event.detail !== 'confirmed') {
+      const previous = valueAt(card, element.dataset.path) || '';
+      element.value = previous;
+      showDialog(`<h2>Move candidate to Passed?</h2><p>Choosing Do not Hire will move ${esc(card.candidate_name || 'this candidate')} to the Passed section.</p><div class="dialog-actions"><button type="button" id="cancel-pass">Cancel</button><button type="button" id="confirm-pass" class="danger-primary">Move to Passed</button></div>`);
+      root.querySelector('#cancel-pass').onclick=closeDialog;
+      root.querySelector('#confirm-pass').onclick=()=>{closeDialog();element.value='Do not Hire';element.dispatchEvent(new CustomEvent('input', {bubbles:true, detail:'confirmed'}));};
+      return;
+    }
     let target = card;
     const path = element.dataset.path.split('.');
     if (element.hasAttribute('data-phone')) element.value = element.value.replace(/\D/g, '').slice(0, element.maxLength);
@@ -454,6 +478,7 @@ function render() {
       }
     }
     card.last_section = page; changed(element.dataset.path); changed('last_section');
+    updateInterviewAttribution();
     if (element.hasAttribute('data-phone') && element.value.length === element.maxLength) {
       const next = {phone_area:'phone_prefix', phone_prefix:'phone_line'}[element.dataset.path];
       if (next) root.querySelector(`[data-path="${next}"]`).focus();
@@ -469,9 +494,9 @@ function render() {
   root.querySelectorAll('.competency-notes textarea').forEach(element => { sizeCompetencyNote(element); element.addEventListener('input', () => sizeCompetencyNote(element)); });
   bindShell();
 }
-function bindLogout() { root.querySelector('#logout').onclick = async () => { try { if (card) await saveCard(); await api('/api/logout',{method:'POST',body:'{}'}); account=null; csrf=''; card=null; queue=[]; view='candidates'; window.location.hash=''; render(); } catch(cause){status(cause.message,true)} }; }
-async function openCard(id) { try { const data=await jsonResponse(await api(`/api/scorecards/${id}`)); if(data.state!=='active'){queue=await jsonResponse(await api('/api/scorecards'));render();status('Candidate is no longer in Candidates.');return;} cardFromPayload(data); page=resumePage(); render(); window.scrollTo(0,0); focusEmpty(firstEmpty()); } catch(cause){status(cause.message,true)} }
-async function backQueue() { try { await saveCard(); card=null; cardId=null; queue=await jsonResponse(await api('/api/scorecards')); render(); window.scrollTo(0,0); } catch(cause){status(cause.message,true)} }
+function bindLogout() { root.querySelector('#logout').onclick = async () => { try { if (card) await saveCard(); await api('/api/logout',{method:'POST',body:'{}'}); account=null; csrf=''; card=null; queue=[]; view='candidates'; status(''); window.location.hash=''; render(); } catch(cause){status(cause.message,true)} }; }
+async function openCard(id) { try { const data=await jsonResponse(await api(`/api/scorecards/${id}`)); if(data.state!=='active'){queue=await jsonResponse(await api('/api/scorecards'));render();status('Candidate is no longer in Candidates.');return;} cardFromPayload(data); page=resumePage(); status(''); render(); window.scrollTo(0,0); focusEmpty(firstEmpty()); } catch(cause){status(cause.message,true)} }
+async function backQueue() { try { await saveCard(); card=null; cardId=null; queue=await jsonResponse(await api('/api/scorecards')); status(''); render(); window.scrollTo(0,0); } catch(cause){status(cause.message,true)} }
 function showMissing(items) {
   showDialog(`<h2>Complete this scorecard first</h2><p>Fill in these items before exporting the PDF:</p><ul class="missing-list">${items.map(item=>`<li>${esc(item)}</li>`).join('')}</ul><button type="button" id="close-dialog">Close</button>`);
   root.querySelector('#close-dialog').onclick=closeDialog;
@@ -503,7 +528,7 @@ async function exportPDF(id) {
 }
 function showDialog(html) {root.querySelector('#export-dialog').innerHTML=`<div class="dialog-backdrop"><section class="dialog panel" role="dialog" aria-modal="true">${html}</section></div>`;}
 function closeDialog(){root.querySelector('#export-dialog').innerHTML='';}
-async function bootstrap(){try{account=await jsonResponse(await api('/api/me'));csrf=account.csrf;queue=await jsonResponse(await api('/api/scorecards'));if(account.role==='admin')users=await jsonResponse(await api('/api/users'));if(account.role!=='admin' && view==='team')view='candidates';render();}catch{account=null;csrf='';render();}}
+async function bootstrap(afterLogin=false){try{account=await jsonResponse(await api('/api/me'));csrf=account.csrf;queue=await jsonResponse(await api('/api/scorecards'));if(account.role==='admin')users=await jsonResponse(await api('/api/users'));if(account.role!=='admin' && view==='team')view='candidates';render();}catch(cause){account=null;csrf='';render();if(afterLogin)status(cause.message||'Could not finish signing in.',true);}}
 window.addEventListener('hashchange', async () => {
   if (!account) return;
   let next=viewFromHash();
@@ -511,7 +536,7 @@ window.addEventListener('hashchange', async () => {
   if (next===view && !card) return;
   try {
     if (card) await saveCard();
-    card=null;cardId=null;view=next;
+    card=null;cardId=null;view=next;status('');
     if (view==='team') users=await jsonResponse(await api('/api/users'));
     else if (view!=='settings') queue=await jsonResponse(await api('/api/scorecards'));
     render();

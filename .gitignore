@@ -14,3 +14,4 @@ previews/
 # uppr: local configuration and data
 /config/
 /data/
+scoreable-backup*.json

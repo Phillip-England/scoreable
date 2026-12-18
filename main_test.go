@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testAdminPassword = "unit-test-only-password"
@@ -280,6 +282,15 @@ func TestHTTPWorkflow(t *testing.T) {
 	if err := json.Unmarshal(me.Body.Bytes(), &identity); err != nil || identity.CSRF == "" {
 		t.Fatalf("me: %s %v", me.Body.String(), err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	usersRequest := httptest.NewRequest("GET", "/api/users", nil).WithContext(ctx)
+	usersRequest.AddCookie(cookie)
+	usersResponse := httptest.NewRecorder()
+	serve(usersResponse, usersRequest)
+	if usersResponse.Code != 200 || !strings.Contains(usersResponse.Body.String(), `"role":"admin"`) {
+		t.Fatalf("admin account list after login: %d %s", usersResponse.Code, usersResponse.Body.String())
+	}
 	for _, endpoint := range []string{"/api/import", "/api/template"} {
 		out := call("GET", endpoint, nil, cookie, "")
 		if out.Code != 404 {
@@ -293,7 +304,13 @@ func TestHTTPWorkflow(t *testing.T) {
 	if denied.Code != 403 {
 		t.Fatalf("missing CSRF: %d", denied.Code)
 	}
-	user := call("POST", "/api/users", nil, cookie, identity.CSRF)
+	if out := call("POST", "/api/users", map[string]string{"first_name": " ", "last_name": "Person"}, cookie, identity.CSRF); out.Code != 400 {
+		t.Fatalf("accepted account without first name: %d", out.Code)
+	}
+	if profile := call("PUT", "/api/me", map[string]string{"first_name": "Admin", "last_name": "User"}, cookie, identity.CSRF); profile.Code != 200 {
+		t.Fatalf("admin profile: %s", profile.Body.String())
+	}
+	user := call("POST", "/api/users", map[string]string{"first_name": "Editor", "last_name": "Person"}, cookie, identity.CSRF)
 	if user.Code != 201 {
 		t.Fatalf("user: %s", user.Body.String())
 	}
@@ -374,6 +391,18 @@ func TestHTTPWorkflow(t *testing.T) {
 	if saved.Code != 200 || !strings.Contains(saved.Body.String(), "Ready to export") {
 		t.Fatalf("save: %s", saved.Body.String())
 	}
+	var savedPayload struct {
+		Card Scorecard `json:"card"`
+	}
+	if err := json.Unmarshal(saved.Body.Bytes(), &savedPayload); err != nil {
+		t.Fatal(err)
+	}
+	for _, interviewStage := range []string{"face_to_face", "final"} {
+		interview := savedPayload.Card.Interviews[interviewStage]
+		if interview.Interviewer != "Admin User" || interview.Date != time.Now().UTC().Format("2006-01-02") {
+			t.Fatalf("%s attribution was not stamped by server: %+v", interviewStage, interview)
+		}
+	}
 	editorRead := call("GET", path, nil, editorCookie, "")
 	if editorRead.Code != 200 {
 		t.Fatalf("editor cannot read shared card: %d", editorRead.Code)
@@ -438,6 +467,23 @@ func TestHTTPWorkflow(t *testing.T) {
 	}
 	if out := call("POST", passedPath+"/confirm-export", map[string]string{"token": strings.Repeat("a", 64)}, cookie, identity.CSRF); out.Code != 409 {
 		t.Fatalf("Passed candidate accepted export confirmation: %d", out.Code)
+	}
+	if out := call("POST", passedPath+"/resurrect", map[string]int{"revision": 1}, cookie, identity.CSRF); out.Code != 409 {
+		t.Fatalf("stale resurrection accepted: %d", out.Code)
+	}
+	if out := call("POST", passedPath+"/resurrect", map[string]int{"revision": 2}, cookie, identity.CSRF); out.Code != 200 || !strings.Contains(out.Body.String(), `"state":"active"`) {
+		t.Fatalf("Passed candidate did not return to Candidates: %s", out.Body.String())
+	}
+	var restoredRaw, restoredState string
+	if err := db.QueryRow(`SELECT data,state FROM app_scorecards WHERE id=?`, passedItem.ID).Scan(&restoredRaw, &restoredState); err != nil {
+		t.Fatal(err)
+	}
+	var restored Scorecard
+	if err := json.Unmarshal([]byte(restoredRaw), &restored); err != nil || restoredState != "active" || isPassed(restored) {
+		t.Fatalf("resurrected candidate retained passed status: %q, %v", restoredState, err)
+	}
+	if out := call("POST", passedPath+"/resurrect", map[string]int{"revision": 3}, cookie, identity.CSRF); out.Code != 409 {
+		t.Fatalf("active candidate was resurrected again: %d", out.Code)
 	}
 	incompletePassed := call("POST", "/api/scorecards", map[string]any{}, cookie, identity.CSRF)
 	var incompleteItem struct {
@@ -561,7 +607,7 @@ func TestAdminAccountManagement(t *testing.T) {
 	if code != 200 {
 		t.Fatal("admin login failed")
 	}
-	created := call("POST", "/api/users", nil, adminCookie, adminCSRF)
+	created := call("POST", "/api/users", map[string]string{"first_name": "Editor", "last_name": "Person"}, adminCookie, adminCSRF)
 	if created.Code != 201 {
 		t.Fatalf("create editor: %s", created.Body.String())
 	}
@@ -575,7 +621,7 @@ func TestAdminAccountManagement(t *testing.T) {
 	}
 	seen := map[string]bool{strings.ToLower(credentials.Username): true}
 	for range 3 {
-		another := call("POST", "/api/users", nil, adminCookie, adminCSRF)
+		another := call("POST", "/api/users", map[string]string{"first_name": "Another", "last_name": "Person"}, adminCookie, adminCSRF)
 		var next struct{ Username, Password string }
 		if err := json.Unmarshal(another.Body.Bytes(), &next); another.Code != 201 || err != nil || seen[strings.ToLower(next.Username)] || len(next.Password) != 64 {
 			t.Fatalf("generated account was not unique: %d %s %v", another.Code, another.Body.String(), err)
@@ -583,9 +629,7 @@ func TestAdminAccountManagement(t *testing.T) {
 		seen[strings.ToLower(next.Username)] = true
 	}
 	var adminID, editorID int64
-	if err := db.QueryRow(`SELECT id FROM app_users WHERE role='admin'`).Scan(&adminID); err != nil {
-		t.Fatal(err)
-	}
+	adminID = 0
 	if err := db.QueryRow(`SELECT id FROM app_users WHERE username=?`, credentials.Username).Scan(&editorID); err != nil || editorID != credentials.ID {
 		t.Fatal(err)
 	}
